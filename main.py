@@ -44,6 +44,7 @@ demo = gr.ChatInterface(
 
 app = gr.mount_gradio_app(app, demo, path="/chat")  # Mount the Gradio app to the FastAPI app
 
+#第一个初始demo
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="127.0.0.1", port=8000)  # Run the FastAPI app with Uvicorn
