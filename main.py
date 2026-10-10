@@ -3,6 +3,8 @@ import gradio as gr
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from llm_client import Llmclient
+from pydantic import BaseModel,Field,ValidationError
+import json
 
 
 load_dotenv(encoding="utf-8")  # Load environment variables from a .env file
@@ -23,22 +25,45 @@ def chat_stream_wrapper(message: str, history: list):
         yield partial_text
 
 def extract_json_handler(input_text: str):
-    """结构化输出：自由文本提取信息返回JSON"""
-    prompt = f"""
-    你是信息提取助手，请从用户输入文本中提取信息，严格只输出JSON，不要多余解释、不要markdown标记。
-    输入内容：
-    {input_text}
+    messages = [
+        {
+            "role": "system",
+            "content": """
+            你是一个订单信息提取助手。
+            请从用户输入中提取订单信息，并且只返回合法 JSON。
+            不要输出 Markdown 代码块或其他解释。
 
-    输出格式示例：
-    {{
-        "name":"",
-        "phone":"",
-        "address":""
-    }}
-    """
-    messages = [{"role": "user", "content": prompt}]
-    result = llm.chat_normal(messages)
-    return result
+            JSON 必须包含以下字段：
+            - product: 商品名称，字符串
+            - quantity: 商品数量，正整数
+            - delivery_city: 配送城市，字符串
+            - delivery_date: 配送日期，字符串，格式为 yyyy-MM-dd
+
+            示例：
+            {
+                "product": "显示器",
+                "quantity": 10,
+                "delivery_city": "上海",
+                "delivery_date": "2026-10-12"
+            }
+            """
+        },
+        {
+            "role": "user",
+            "content": input_text
+        }
+    ]
+    try:
+        result = llm.chat_normal(messages)
+        data = json.loads(result)  # Validate if the result is a valid JSON
+        order = OrderInfo.model_validate(data)  # Validate the JSON against the Pydantic model
+        return order.model_dump_json(indent=2)
+    except json.JSONDecodeError:
+        return "返回的内容不是合法的 JSON，请检查输入或模型输出。"
+    except ValidationError as e:
+        return f"订单数据校验失败: {e}"
+    except Exception as e:
+        return f"订单获取失败： {e}"
 
 with gr.Blocks() as demo:
     gr.Markdown("AI应用工程师1-2周demo")
@@ -55,6 +80,12 @@ with gr.Blocks() as demo:
             btn = gr.Button("提取信息")
             btn.click(fn=extract_json_handler, inputs=text_in, outputs=text_out)
 
+#订单模型
+class OrderInfo(BaseModel):
+    product : str = Field(min_length = 1, description = "产品名称不能为空")
+    quantity : int = Field(gt = 0, description = "数量必须大于0")
+    delivery_city : str = Field(min_length = 1, description = "交付城市不能为空")
+    delivery_date : str
 
 app = gr.mount_gradio_app(app, demo, path="/")  # Mount the Gradio app to the FastAPI app
 
