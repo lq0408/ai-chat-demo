@@ -1,10 +1,12 @@
 import os
+import json
+from datetime import datetime
+
 import gradio as gr
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from llm_client import Llmclient
-from pydantic import BaseModel,Field,ValidationError
-import json
+from pydantic import BaseModel, Field, ValidationError
 
 
 load_dotenv(encoding="utf-8")  # Load environment variables from a .env file
@@ -28,7 +30,7 @@ def extract_json_handler(input_text: str):
     messages = [
         {
             "role": "system",
-            "content": """
+            "content": f"""
             你是一个订单信息提取助手。
             请从用户输入中提取订单信息，并且只返回合法 JSON。
             不要输出 Markdown 代码块或其他解释。
@@ -37,15 +39,15 @@ def extract_json_handler(input_text: str):
             - product: 商品名称，字符串
             - quantity: 商品数量，正整数
             - delivery_city: 配送城市，字符串
-            - delivery_date: 配送日期，字符串，格式为 yyyy-MM-dd
+            - delivery_date: 配送日期，字符串，格式为 yyyy-MM-dd。若用户未指定年份，使用当前年份 {datetime.now().year}
 
             示例：
-            {
+            {{
                 "product": "显示器",
                 "quantity": 10,
                 "delivery_city": "上海",
                 "delivery_date": "2026-10-12"
-            }
+            }}
             """
         },
         {
