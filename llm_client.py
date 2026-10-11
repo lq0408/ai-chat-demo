@@ -23,18 +23,21 @@ class Llmclient:
             timeout = self.timeout
         )
 
-    def chat_normal(self, messages: list):
+    def chat_normal(self, messages: list,response_format = None):
+        kwargs = {
+            "model": self.model,
+            "messages": messages,
+            "stream": False,
+            "temperature": self.temparature,
+            "max_tokens": self.max_length
+        }
+        if response_format is not None:
+            kwargs["response_format"] = response_format
         """普通非流式调用"""
         attempt = 0
         while attempt <= self.max_retry:
             try:
-                resp = self.client.chat.completions.create(
-                    model = self.model,
-                    messages = messages,
-                    stream = False,
-                    temperature = self.temparature,
-                    max_tokens = self.max_length
-                )
+                resp = self.client.chat.completions.create(**kwargs)
                 return resp.choices[0].message.content
             except (APIConnectionError, RateLimitError) as e:
                 attempt += 1

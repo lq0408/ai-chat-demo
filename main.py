@@ -1,6 +1,6 @@
 import os
 import json
-from datetime import datetime
+from datetime import date, datetime
 
 import gradio as gr
 from dotenv import load_dotenv
@@ -56,12 +56,9 @@ def extract_json_handler(input_text: str):
         }
     ]
     try:
-        result = llm.chat_normal(messages)
-        data = json.loads(result)  # Validate if the result is a valid JSON
-        order = OrderInfo.model_validate(data)  # Validate the JSON against the Pydantic model
+        result = llm.chat_normal(messages, response_format={"type": "json_object"})
+        order = OrderInfo.model_validate_json(result)  # Validate the JSON against the Pydantic model
         return order.model_dump_json(indent=2)
-    except json.JSONDecodeError:
-        return "返回的内容不是合法的 JSON，请检查输入或模型输出。"
     except ValidationError as e:
         return f"订单数据校验失败: {e}"
     except Exception as e:
@@ -87,7 +84,7 @@ class OrderInfo(BaseModel):
     product : str = Field(min_length = 1, description = "产品名称不能为空")
     quantity : int = Field(gt = 0, description = "数量必须大于0")
     delivery_city : str = Field(min_length = 1, description = "交付城市不能为空")
-    delivery_date : str
+    delivery_date : date
 
 app = gr.mount_gradio_app(app, demo, path="/")  # Mount the Gradio app to the FastAPI app
 
