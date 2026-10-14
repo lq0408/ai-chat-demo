@@ -60,9 +60,16 @@ def extract_json_handler(input_text: str):
         order = OrderInfo.model_validate_json(result)  # Validate the JSON against the Pydantic model
         return order.model_dump_json(indent=2)
     except ValidationError as e:
-        return f"订单数据校验失败: {e}"
+        errors = e.errors()
+
+        if any(err['type'] == 'json_invalid' for err in errors):
+            return f"模型输出格式异常，请重试。"
+
+        details = ";".join(f"{'.'.join(str(x) for x in err['loc'])} : {err['msg']}" for err in errors)
+
+        return f"订单数据校验失败: {details}"
     except Exception as e:
-        return f"订单获取失败： {e}"
+        return f"AI服务暂不可用，请稍后重试。"
 
 with gr.Blocks() as demo:
     gr.Markdown("AI应用工程师1-2周demo")
