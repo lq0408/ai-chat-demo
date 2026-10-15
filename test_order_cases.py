@@ -28,6 +28,39 @@ expected_valid = [
     False,  # 10. 非法日期
 ]
 
+expected_orders = [
+    {
+        "product": "显示器",
+        "quantity": 3,
+        "delivery_city": "上海",
+        "delivery_date": "2026-10-20",
+    },
+    {
+        "product": "键盘",
+        "quantity": 5,
+        "delivery_city": "北京",
+        "delivery_date": "2026-11-05",
+    },
+    {
+        "product": "笔记本电脑",
+        "quantity": 2,
+        "delivery_city": "深圳",
+        "delivery_date": "2026-12-01",
+    },
+    {
+        "product": "鼠标",
+        "quantity": 10,
+        "delivery_city": "杭州",
+        "delivery_date": "2026-10-25",
+    },
+    {
+        "product": "打印机",
+        "quantity": 1,
+        "delivery_city": "成都",
+        "delivery_date": "2026-11-15",
+    },
+]
+
 SYSTEM_PROMPT = """
 你是订单信息提取助手。
 只输出 JSON，不要输出解释或 Markdown。
@@ -59,6 +92,11 @@ for index, case in enumerate(test_cases, start=1):
     result = llm.chat_normal(messages)
     print("模型返回：", result)
 
+    # API 错误不是有效的订单校验结果
+    if result.startswith(("网络/限流异常:", "API错误:", "认证错误:")):
+        print("测试判定：未完成（API 调用失败，需要重试）")
+        continue
+
     try:
         data = json.loads(result)
         order = OrderInfo.model_validate(data)
@@ -69,13 +107,37 @@ for index, case in enumerate(test_cases, start=1):
         print("实际：Pydantic 校验通过")
         print(order)
 
+        # 前 5 条有效订单：进一步比较字段内容
+        if index <= 5:
+            expected_order = expected_orders[index - 1]
+            actual_order = order.model_dump(mode="json")
+
+            mismatches = []
+
+            for field, expected_value in expected_order.items():
+                actual_value = actual_order[field]
+
+                if actual_value != expected_value:
+                    mismatches.append(
+                        f"{field}: 预期={expected_value!r}, "
+                        f"实际={actual_value!r}"
+                    )
+
+            if mismatches:
+                actual = False
+                print("字段内容错误：")
+                for mismatch in mismatches:
+                    print(" -", mismatch)
+            else:
+                print("字段内容比较：全部正确")
+
     except (json.JSONDecodeError, ValueError, TypeError) as exc:
         actual = False
 
         print("实际：未通过校验")
         print(exc)
 
-    # 判断实际结果是否符合预期
+    # 判断结构校验及字段正确性是否符合预期
     if actual == expected:
         passed += 1
         print("测试判定：通过")
