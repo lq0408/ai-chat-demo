@@ -5,7 +5,7 @@ from datetime import date, datetime
 import gradio as gr
 from dotenv import load_dotenv
 from fastapi import FastAPI
-from llm_client import Llmclient
+from ai_chat_demo.llm_client import Llmclient
 from pydantic import BaseModel, Field, ValidationError
 
 
