@@ -17,7 +17,7 @@ dependencies = [
 ]
 
 [project.scripts]
-ai-chat-demo = "ai_chat_demo:main"
+ai-chat-demo = "ai_chat_demo.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.12.15,<0.13.0"]
