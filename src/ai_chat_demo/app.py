@@ -24,6 +24,31 @@ class OrderInfo(BaseModel):
     delivery_city: str = Field(min_length=1, description="交付城市不能为空")
     delivery_date: date
 
+def _normalize_content(content : str) -> dict:
+    """把 Gradio 的 content 规整成纯文本。
+
+    Gradio 的 history/message 里 content 可能是：
+      - str: 普通文本
+      - list: [{'path': ...}, '文本']  多模态混合列表
+    模型 API 要求 content 是 str，或元素全是 dict 的列表。
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text") or item.get("value")
+                if text:
+                    parts.append(str(text))
+        return "\n".join(parts)
+    if isinstance(content, dict):
+        text = content.get("text") or content.get("value")
+        return str(text) if text else ""
+    return str(content) if content else ""
+
 def history_to_messages(history: list, message: str) -> list[dict]:
     """把 Gradio 的聊天历史转成模型用的 messages 格式。
 
@@ -33,10 +58,12 @@ def history_to_messages(history: list, message: str) -> list[dict]:
     messages = []
     for item in history:
         role = item.get("role")
-        content = item.get("content")
-        if role in ("user", "assistant") and content:
+        if role not in ("user", "assistant"):
+            continue
+        content = _normalize_content(item.get("content"))
+        if content:
             messages.append({"role": role, "content": content})
-    messages.append({"role": "user", "content": message})
+    messages.append({"role": "user", "content": _normalize_content(message)})
     return messages
 
 def create_app() -> FastAPI:

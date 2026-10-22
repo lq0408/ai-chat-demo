@@ -10,13 +10,13 @@ load_dotenv(encoding="utf-8")
 
 class Llmclient:
     def __init__(self):
-        self.api_key = os.getenv("DASHSCOPE_API_KEY")
+        self.api_key = os.getenv("API_KEY")
         self.base_url = os.getenv("BASE_URL")
         self.model = os.getenv("MODEL_NAME")
         #请求配置
         self.timeout = 10  # 请求超时时间，单位为秒
         self.max_retry = 2  # 最大重试次数
-        self.max_length = 2048  # 最大输入长度
+        self.max_length = 256000  # 最大输入长度
         self.max_tools_execute = 5 #工具最大循环次数
         self.temparature = 0.7  # 温度参数，控制生成文本的随机性
         self.client = OpenAI(
@@ -38,12 +38,13 @@ class Llmclient:
         """普通非流式调用"""
         try:
             resp = self._create_with_retry(**kwargs)
-            return resp.choices[0].message.content
+            content = resp.choices[0].message.content
+            if content is None:
+                finish = resp.choices[0].finish_reason
+                return f"模型未返回内容（finish_reason={finish}），请重试或调整 max_tokens"
+            return content
         except (APIConnectionError, RateLimitError) as e:
-            attempt += 1
-            if attempt > self.max_retry:
-                return f"网络/限流异常: {str(e)}"
-            time.sleep(1)  # 等待一段时间后重试
+            return f"网络/限流异常: {str(e)}" 
         except AuthenticationError as e:
             return f"认证错误: {str(e)}"
         except APIError as e:
@@ -65,10 +66,13 @@ class Llmclient:
                     temperature = self.temparature,
                     max_tokens = self.max_length
                 )
-             
+                produced = False
                 for chunk in stream:
                     if chunk.choices and chunk.choices[0].delta.content:
+                        produced = True
                         yield chunk.choices[0].delta.content
+                if not produced:
+                    yield "模型未返回内容，请重试或调整 max_tokens"
                 return
             except (APIConnectionError, RateLimitError) as e:
                 attempt += 1
