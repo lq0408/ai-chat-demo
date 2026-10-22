@@ -116,11 +116,8 @@ def create_app() -> FastAPI:
         ]
         try:
             result = llm.chat_normal(messages, response_format={"type": "json_object"})
-            # chat_normal 可能返回错误字符串，先判断
-            if isinstance(result, str) and result.startswith((
-                "模型未返回内容", "网络/限流异常", "认证错误",
-                "API错误", "服务错误", "模型服务暂时不可用", "未知错误"
-            )):
+            # chat_normal 可能返回非 JSON 的错误字符串（如“模型未返回内容…”），直接透传
+            if isinstance(result, str) and not result.lstrip().startswith("{"):
                 return result
             order = OrderInfo.model_validate_json(result)
             return order.model_dump_json(indent=2)
