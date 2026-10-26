@@ -11,6 +11,7 @@ dependencies = [
     "fastapi>=0.142.2",
     "gradio>=6.29.1",
     "httpx>=0.28.1",
+    "numpy>=2.5.3",
     "openai>=3.24.0",
     "python-dotenv>=1.2.4",
     "uvicorn>=0.54.0",

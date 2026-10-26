@@ -8,3 +8,4 @@ __pycache__/
 .claude
 data/
 *.db
+.pytest_cache

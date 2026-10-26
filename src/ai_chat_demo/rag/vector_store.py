@@ -1,0 +1,120 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+
+from ai_chat_demo.rag.chunker import Chunk
+
+from .embedding import cosine_similarity
+
+DB_PATH = Path(__file__).resolve().parents[3] / "data" / "rag.db"
+
+@contextmanager
+def get_connection():
+    DB_PATH.parent.mkdir(parents=True,exist_ok=True)
+    conn = sqlite3.connect(DB_PATH,timeout=5)
+    conn.row_factory = sqlite3.Row
+    try:
+        with conn:
+            yield conn
+    except:
+        conn.close()
+
+def init_db():
+    with get_connection as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS document_chunks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                doc_id TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                embedding TEXT NOT NULL
+            )
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_document_chunks_doc_id "
+            "ON document_chunks(doc_id)"
+        )
+
+class VectorStore:
+    """基于 SQLite 的简易向量库：存储片段 + 向量，支持 Top-K 余弦检索。
+
+    设计意图：
+    - 第 5 周成本 ¥0，且还未引入 pgvector（第 8 周），所以用 SQLite +
+      Python 纯代码计算余弦相似度，数据量小（数千条片段）时完全够用。
+    - 向量以 JSON 字符串存一列，方便调试和可读性。
+
+    关键逻辑：
+    - add_chunks：把一组 (chunk, embedding) 写入数据库。
+    - search：把全表向量取出，用 Python 计算与查询向量的余弦相似度，
+      降序取 Top-K。这是“手写向量检索”的核心。
+
+    易错点：
+    - 向量维度必须与查询向量一致，否则余弦相似度无意义。
+    - 全表扫描 O(N) 在数据量大时会慢，第 8 周引入 pgvector 后用索引优化。
+    """
+    def __init__(self,db_path : Path | None = None):
+        global DB_PATH
+        if db_path is not None:
+            DB_PATH = db_path
+        init_db()
+
+    def add_chunks(self, doc_id: str, chunks: list[Chunk], embeddings: list[list[float]]) -> None:
+        if len(chunks) != len(embeddings):
+            raise ValueError("chunks 与 embeddings 数量必须一致")
+        with get_connection() as conn:
+            for chunk, emb in zip(chunks, embeddings):
+                conn.execute(
+                    """
+                    INSERT INTO document_chunks
+                        (doc_id, chunk_index, content, embedding)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        doc_id,
+                        chunk.index,
+                        chunk.content,
+                        json.dumps(emb, ensure_ascii=False),
+                    ),
+                )
+
+    def search(self,query_embedding : list[float], top_k : int = 5) -> list[dict]:
+        """返回与查询向量最相似的 top_k 个片段。"""
+        if top_k <= 0:
+            raise ValueError("top_k 必须大于 0")
+
+        with get_connection() as conn:
+             rows = conn.execute(
+                "SELECT id, doc_id, chunk_index, content, embedding FROM document_chunks"
+            ).fetchall()
+
+        scored = []
+        for row in rows:
+            emb = json.loads(row["embedding"])
+            score = cosine_similarity(query_embedding,emb)
+            scored.append(
+                {
+                    "id":row["id"],
+                    "doc_id":row["doc_id"],
+                    "chunk_index":row["chunk_index"],
+                    "content":row["content"],
+                    "score":score
+                }
+            )
+        scored.sort(key=lambda item: item["score"],reverse=True)
+        return scored[:top_k]
+
+    def count(self) -> int:
+        with get_connection() as conn:
+            row = conn.execute("SELECT COUNT(*) AS c FROM document_chunks").fetchone()
+        return row["c"]
+
+    def clear(self) -> None:
+        with get_connection() as conn:
+            conn.execute("DELETE FROM document_chunks")
+
+    def delete(self, params:list[int]) -> None:
+            with get_connection() as conn:
+                conn.execute("DELETE FROM document_chunks where id in (?)",",".join(params))
