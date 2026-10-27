@@ -17,7 +17,7 @@ doc.write_text(
 # 2. 用本地兜底 Embedding（不需要 API Key，¥0 跑通）
 emb = SentenceTransformerEmbedding()
 store = VectorStore()
-pipe = RagPipeline(embedding_model=emb, vector_store=store, chunk_size=30, overlap=6)
+pipe = RagPipeline(embedding_model=emb, vector_store=store, chunk_size=400, overlap=80)
 
 # 3. 导入文档
 n = pipe.ingest(str(doc), doc_id="handbook")
