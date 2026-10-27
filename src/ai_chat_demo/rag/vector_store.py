@@ -19,11 +19,11 @@ def get_connection():
     try:
         with conn:
             yield conn
-    except:
+    finally:
         conn.close()
 
 def init_db():
-    with get_connection as conn:
+    with get_connection() as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS document_chunks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -116,5 +116,8 @@ class VectorStore:
             conn.execute("DELETE FROM document_chunks")
 
     def delete(self, params:list[int]) -> None:
+            if not params:
+                return
+            pl = ",".join(["?" for _ in params])
             with get_connection() as conn:
-                conn.execute("DELETE FROM document_chunks where id in (?)",",".join(params))
+                conn.execute(f"DELETE FROM document_chunks where id in ({pl})",",".join(params))

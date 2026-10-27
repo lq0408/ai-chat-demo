@@ -33,8 +33,8 @@ class RagPipeline:
         self.vector_store.add_chunks(doc_id=doc_id, chunks=chunks, embeddings=embeddings)
         return len(chunks)
 
-    def search(self,query : str):
-        embedding = self.embedding_model.embed(str)
-        return self.vector_store.search(embedding, 10)
+    def search(self, query : str, top_k : int = 5):
+        embedding = self.embedding_model.embed(query)
+        return self.vector_store.search(embedding, top_k)
         
         

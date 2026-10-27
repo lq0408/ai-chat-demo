@@ -52,6 +52,9 @@ class SentenceTransformerEmbedding(EmbeddingModel):
     sentence-transformers 实现，接口和 LocalFallbackEmbedding 完全对齐，可直接替换
     优先 BAAI/bge-small-zh-v1.5；第一次运行自动下载模型缓存，后续离线可用
     """
+    _shared_model = None  # 类级别缓存
+    _shared_model_name = None
+
     def __init__(
         self,
         model_name: str = "BAAI/bge-small-zh-v1.5",
@@ -65,11 +68,14 @@ class SentenceTransformerEmbedding(EmbeddingModel):
         self._model = None
         # BGE官方前缀
         self.query_prefix = "为这个句子生成表示以用于检索相关文章："
-
+        
     def _load_model(self):
-        if self._model is None:
+        # 如果模型名没变，复用已加载的模型
+        if SentenceTransformerEmbedding._shared_model is None or SentenceTransformerEmbedding._shared_model_name != self.model_name:
             from sentence_transformers import SentenceTransformer
-            self._model = SentenceTransformer(self.model_name)
+            SentenceTransformerEmbedding._shared_model = SentenceTransformer(self.model_name)
+            SentenceTransformerEmbedding._shared_model_name = self.model_name
+        self._model = SentenceTransformerEmbedding._shared_model
         return self._model
 
     def _preprocess_text(self, text: str) -> str:
