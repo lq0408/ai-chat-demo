@@ -7,6 +7,7 @@ FastAPI + Gradio + Qwen 实现的 AI 应用入门项目，覆盖结构化输出�
 | 普通对话 | 浏览器实时流式输出 | Streaming |
 | 结构化输出 | 自然语言 → 符合 Schema 的 JSON | Pydantic |
 | 业务助手 | 查订单、查库存、创建订单 | Tool Calling + SQLite |
+| 知识库问答 | 上传文档 → 检索 → Qwen 回答 + 引用来源 | RAG（手写基础版） |
 
 ## 技术栈
 - Python 3.14 / [uv](https://docs.astral.sh/uv/) 包管理
@@ -145,10 +146,67 @@ arguments 分散在后续 chunk），需要额外累积拼接，是下一步的�
 ## 后续计划
 
 - [ ] 流式输出 + 工具调用（增量 \`tool_calls\` 拼接）
-- [ ] RAG 知识库（文档解析 → 切片 → 向量检索）
+- [x] RAG 知识库（文档解析 → 切片 → 向量检索）
 - [ ] Vue 3 前端替换 Gradio
 - [ ] PostgreSQL + pgvector 持久化
 - [ ] Docker 部署
+
+## 第 5–6 周：手写基础 RAG 与企业知识库
+
+### 功能说明
+
+`src/ai_chat_demo/rag/` 实现了手写基础 RAG 管道，文档 → 解析 → 切片 → Embedding → 向量存储 → Top-K 检索 → Qwen 回答 + 引用来源。
+
+| 模块 | 文件 | 职责 |
+|------|------|------|
+| 文档解析 | `rag/parser.py` | 读取 `.txt` / `.md`，返回纯文本 |
+| 文本切片 | `rag/chunker.py` | 滑动窗口 + 句边界对齐 + overlap 重叠 |
+| 向量化 | `rag/embedding.py` | Embedding 接口 + 本地兜底向量 + 余弦相似度 |
+| 向量库 | `rag/vector_store.py` | SQLite 存储片段 + 向量，支持 Top-K 检索 |
+| 管道编排 | `rag/pipeline.py` | `ingest()` / `search()` / `answer()` |
+
+### 快速启动
+
+```bash
+# 1. 安装依赖
+uv sync
+
+# 2. 配置 API Key（用于 Qwen 生成答案）
+cp .env.example .env
+# 编辑 .env，填入 API_KEY / BASE_URL / MODEL_NAME
+
+# 3. 启动服务
+uv run python main.py
+
+# 4. 访问知识库问答
+# 浏览器打开 http://127.0.0.1:8000，切到「知识库问答」标签页
+# 上传 data/knowledge/ 下的 .txt 文档，点击「导入选中文档」
+# 提出问题，查看 AI 回答与引用来源
+```
+
+### 测试文档
+
+`data/knowledge/` 已内置 5 个示例知识库文档：
+- `employee_handbook.txt`：员工手册（入职、考勤、薪酬、离职）
+- `leave_policy.txt`：休假政策（年假、病假、事假、婚假产假）
+- `reimbursement.txt`：报销流程（时限、流程、发票要求）
+- `it_support.txt`：IT 支持（密码重置、VPN、报修、软件安装）
+- `expense_guide.txt`：差旅费报销标准
+
+### 运行测试
+
+```bash
+# 第 5 周 RAG 测试
+uv run python -m unittest tests.test_rag -v
+
+# 第 4 周 工具调用测试（回归）
+uv run python -m unittest tests.test_tools -v
+```
+
+### 成本说明
+
+第 5–6 周 Embedding 默认使用 `LocalFallbackEmbedding`（本地哈希向量，¥0，无网络依赖）；Qwen 仅用于生成最终答案，走 OpenAI 兼容接口，按实际调用计费.
+
 
 ## License
 
