@@ -70,6 +70,14 @@ def create_app() -> FastAPI:
     """创建并返回装配好的 FastAPI 应用。"""
     llm = Llmclient()
 
+    from ai_chat_demo.rag.embedding import SentenceTransformerEmbedding
+    from ai_chat_demo.rag.vector_store import VectorStore
+    from ai_chat_demo.rag.pipeline import RagPipeline
+
+    rag_emb = SentenceTransformerEmbedding()
+    rag_store = VectorStore()
+    pipe = RagPipeline(embedding_model=rag_emb, vector_store=rag_store, llm_client=llm)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         init_db()
@@ -164,6 +172,107 @@ def create_app() -> FastAPI:
                     fn=business_handler,
                     title="订单/库存助手",
                     description="可查询订单、库存，并创建新订单",
+                )
+            with gr.TabItem("知识库问答"):
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        gr.Markdown("### 文档管理")
+                        file_upload = gr.File(
+                            label="上传知识库文档 (.txt/.md)",
+                            file_count="multiple",
+                        )
+                        btn_ingest = gr.Button("导入选中文档", variant="primary")
+                        ingest_msg = gr.Textbox(label="导入结果", interactive=False)
+                        doc_list = gr.Dataframe(
+                            headers=["doc_id", "chunks"],
+                            label="已导入文档",
+                            interactive=False,
+                        )
+                        btn_refresh = gr.Button("刷新列表")
+
+                    with gr.Column(scale=2):
+                        gr.Markdown("### 提问")
+                        kb_question = gr.Textbox(
+                            label="提出问题",
+                            lines=3,
+                            placeholder="例如：年假政策是什么？报销流程如何？",
+                        )
+                        btn_ask = gr.Button("提问", variant="primary")
+                        kb_answer = gr.Textbox(
+                            label="AI 回答",
+                            lines=8,
+                            interactive=False,
+                        )
+                        kb_sources = gr.Textbox(
+                            label="引用来源",
+                            lines=6,
+                            interactive=False,
+                        )
+
+                def _kb_list_rows():
+                    docs = pipe.vector_store.list_docs()
+                    rows = []
+                    from ai_chat_demo.rag.vector_store import get_connection
+                    for d in docs:
+                        with get_connection() as conn:
+                            cnt = conn.execute(
+                                "SELECT COUNT(*) AS c FROM document_chunks WHERE doc_id = ?",
+                                (d,),
+                            ).fetchone()["c"]
+                        rows.append([d, cnt])
+                    return rows
+
+                def kb_ingest_handler(files):
+                    if not files:
+                        return "请先选择文件", []
+                    total = 0
+                    msg_parts = []
+                    from pathlib import Path
+                    for f in files:
+                        try:
+                            # Gradio 可能传入文件对象（有 .name），也可能直接传入路径字符串
+                            if hasattr(f, "name"):
+                                path = f.name
+                            else:
+                                path = str(f)
+                            name = Path(path).name  # 只用文件名做 doc_id，避免完整路径
+                            n = pipe.ingest(path, doc_id=name)
+                            total += n
+                            msg_parts.append(f"{name}: {n} 片段")
+                        except Exception as e:
+                            msg_parts.append(f"{f}: 导入失败 - {e}")
+                    return "\n".join(msg_parts) + f"\n\n共计 {total} 片段", _kb_list_rows()
+
+                def kb_list_handler():
+                    return _kb_list_rows()
+
+                def kb_answer_handler(question: str):
+                    if not question or not question.strip():
+                        return "请输入问题", ""
+                    result = pipe.answer(question.strip(), top_k=5)
+                    answer = result["answer"]
+                    sources = result["sources"]
+                    if not sources:
+                        src_text = "（无引用来源，知识库中未找到相关文档）"
+                    else:
+                        lines = []
+                        for s in sources:
+                            lines.append(
+                                f"[{s['doc_id']}#chunk{s['chunk_index']}] score={s['score']}\n{s['content'][:120]}..."
+                            )
+                        src_text = "\n\n".join(lines)
+                    return answer, src_text
+
+                btn_ingest.click(
+                    fn=kb_ingest_handler,
+                    inputs=file_upload,
+                    outputs=[ingest_msg, doc_list],
+                )
+                btn_refresh.click(fn=kb_list_handler, outputs=doc_list)
+                btn_ask.click(
+                    fn=kb_answer_handler,
+                    inputs=kb_question,
+                    outputs=[kb_answer, kb_sources],
                 )
 
     return gr.mount_gradio_app(app, demo, path="/")

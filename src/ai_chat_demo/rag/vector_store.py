@@ -115,9 +115,30 @@ class VectorStore:
         with get_connection() as conn:
             conn.execute("DELETE FROM document_chunks")
 
-    def delete(self, params:list[int]) -> None:
-            if not params:
-                return
-            pl = ",".join(["?" for _ in params])
-            with get_connection() as conn:
-                conn.execute(f"DELETE FROM document_chunks where id in ({pl})",",".join(params))
+    def delete(self, params: list[int]) -> int:
+        """按 id 列表删除片段，返回删除行数。"""
+        if not params:
+            return 0
+        placeholders = ",".join(["?" for _ in params])
+        with get_connection() as conn:
+            cursor = conn.execute(
+                f"DELETE FROM document_chunks WHERE id IN ({placeholders})",
+                params,
+            )
+        return cursor.rowcount
+
+    def list_docs(self) -> list[str]:
+        """返回所有已导入的 doc_id 列表。"""
+        with get_connection() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT doc_id FROM document_chunks ORDER BY doc_id"
+            ).fetchall()
+        return [row["doc_id"] for row in rows]
+
+    def delete_doc(self, doc_id: str) -> int:
+        """删除指定 doc_id 的所有片段，返回删除行数。"""
+        with get_connection() as conn:
+            cursor = conn.execute(
+                "DELETE FROM document_chunks WHERE doc_id = ?", (doc_id,)
+            )
+        return cursor.rowcount

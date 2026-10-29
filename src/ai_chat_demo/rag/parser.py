@@ -26,7 +26,7 @@ def parse_file(path : str | Path) -> str :
         raise ValueError(
             f"暂不支持的文件类型: {suffix}，仅支持 {sorted(SUPPORTED_SUFFIXES)}"
         )
-    return p.read_text(encoding = "utf_8")
+    return p.read_text(encoding = "utf-8")
 
 
 
