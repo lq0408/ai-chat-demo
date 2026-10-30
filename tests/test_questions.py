@@ -4,16 +4,17 @@
     uv run python tests/test_questions.py
 
 验证方式：
-- 用 SentenceTransformerEmbedding 做检索（首次会下载 BAAI/bge-small-zh-v1.5 模型）
+- 用 ApiEmbedding 做检索（外部向量化模型，通过 OpenAI 兼容接口）
 - 对每个问题，检查 Top-K 检索结果中是否包含预期文档和关键词
 - 不依赖 Qwen API，避免网络波动和配额消耗
 """
 
-from ai_chat_demo.rag.embedding import SentenceTransformerEmbedding
+from ai_chat_demo.rag.embedding import ApiEmbedding
 from ai_chat_demo.rag.vector_store import VectorStore
 from ai_chat_demo.rag.pipeline import RagPipeline
 from pathlib import Path
 import tempfile
+import time
 
 # 20 个测试问题：(问题, 预期关键词, 预期命中的文档)
 TEST_CASES = [
@@ -56,7 +57,7 @@ def main():
         tmp_db.unlink()
 
     store = VectorStore(db_path=tmp_db)
-    emb = SentenceTransformerEmbedding()
+    emb = ApiEmbedding()
     pipe = RagPipeline(
         embedding_model=emb,
         vector_store=store,
@@ -89,7 +90,11 @@ def main():
     failed = 0
 
     for i, (question, expected_keywords, expected_doc) in enumerate(TEST_CASES, 1):
-        # 用 search() 做检索验证（零网络，不依赖 Qwen API）
+        # OpenRouter 免费模型每分钟限 20 次请求，加延迟避免 429
+        if i > 1:
+            time.sleep(3.5)
+
+        # 用 search() 做检索验证
         results = pipe.search(question, top_k=5)
 
         # 检查引用来源中是否包含预期文档
@@ -102,7 +107,7 @@ def main():
         keyword_ok = len(keyword_hits) >= max(1, len(expected_keywords) // 2)
 
         status = "[OK]" if (keyword_ok and doc_ok) else "[FAIL]"
-        if status == "✅ 通过":
+        if status == "[OK]":
             passed += 1
         else:
             failed += 1

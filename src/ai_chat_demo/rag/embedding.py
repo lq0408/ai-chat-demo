@@ -43,7 +43,7 @@ class ApiEmbedding(EmbeddingModel):
 
         for l in itertools.batched(texts, 200):
             resp = self.client.embeddings.create(model=self.model, input = l)
-            result.append([item.embedding for item in resp.data])
+            result.extend([item.embedding for item in resp.data])
 
         return result
 
