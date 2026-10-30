@@ -75,10 +75,26 @@ ai-chat-demo/
 │   ├── cli.py               # 命令行入口
 │   ├── llm_client.py        # LLM 客户端：流式 / 非流式 / 工具调用 / 重试
 │   ├── database.py          # SQLite 数据访问与建表
-│   └── tools.py             # Tool Schema 定义与执行分发
+│   ├── tools.py             # Tool Schema 定义与执行分发
+│   └── rag/                 # 第 5–6 周：手写基础 RAG
+│       ├── __init__.py      # 包入口，导出所有公共类
+│       ├── parser.py        # 文档解析（TXT/Markdown）
+│       ├── chunker.py       # 文本切片（带 overlap 重叠）
+│       ├── embedding.py     # 向量化（EmbeddingModel 接口 + 本地兜底）
+│       ├── vector_store.py  # SQLite 向量库 + Top-K 检索
+│       └── pipeline.py      # RAG 管道编排（ingest/search/answer）
 ├── tests/
-│   └── test_tools.py        # 工具调用测试
-└── data/                    # SQLite 数据库文件（已 gitignore）
+│   ├── test_tools.py        # 第 4 周：工具调用测试
+│   ├── test_rag.py          # 第 5 周：RAG 单元测试（12 个用例）
+│   └── test_rag_qa.py       # 第 6 周：RAG 问答测试
+├── data/
+│   └── knowledge/           # 第 6 周：知识库测试文档
+│       ├── employee_handbook.txt
+│       ├── leave_policy.txt
+│       ├── reimbursement.txt
+│       ├── it_support.txt
+│       └── expense_guide.txt
+└── *.db                     # SQLite 数据库文件（已 gitignore）
 \`\`\`
 
 ## 核心设计

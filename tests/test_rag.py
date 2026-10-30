@@ -5,7 +5,7 @@ import gc
 
 from ai_chat_demo.rag.parser import parse_file
 from ai_chat_demo.rag.chunker import chunk_text, Chunk
-from ai_chat_demo.rag.embedding import SentenceTransformerEmbedding, cosine_similarity
+from ai_chat_demo.rag.embedding import LocalFallbackEmbedding, cosine_similarity
 from ai_chat_demo.rag.vector_store import VectorStore
 from ai_chat_demo.rag.pipeline import RagPipeline
 
@@ -22,7 +22,7 @@ class TestRag(unittest.TestCase):
             except PermissionError:
                 pass
         self.store = VectorStore(db_path=self.tmp_db)
-        self.emb = SentenceTransformerEmbedding()
+        self.emb = LocalFallbackEmbedding(dim=64, ngram=3)
         self.pipe = RagPipeline(
             embedding_model=self.emb,
             vector_store=self.store,
@@ -86,13 +86,13 @@ class TestRag(unittest.TestCase):
         self.assertAlmostEqual(cosine_similarity([1.0, 0.0], [0.0, 1.0]), 0.0)
 
     def test_08_local_embedding_same_text_similar(self):
-        emb = SentenceTransformerEmbedding()
+        emb = LocalFallbackEmbedding()
         v1 = emb.embed("订单管理系统设计文档")
         v2 = emb.embed("订单管理系统设计文档")
         self.assertAlmostEqual(cosine_similarity(v1, v2), 1.0)
 
     def test_09_local_embedding_different_text(self):
-        emb = SentenceTransformerEmbedding()
+        emb = LocalFallbackEmbedding()
         v1 = emb.embed("苹果香蕉橘子")
         v2 = emb.embed("量子力学相对论")
         self.assertLess(cosine_similarity(v1, v2), cosine_similarity(v1, v1))

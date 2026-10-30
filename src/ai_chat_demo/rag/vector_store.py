@@ -9,12 +9,12 @@ from ai_chat_demo.rag.chunker import Chunk
 
 from .embedding import cosine_similarity
 
-DB_PATH = Path(__file__).resolve().parents[3] / "data" / "rag.db"
+DEFAULT_DB_PATH = Path(__file__).resolve().parents[3] / "data" / "rag.db"
 
 @contextmanager
-def get_connection():
-    DB_PATH.parent.mkdir(parents=True,exist_ok=True)
-    conn = sqlite3.connect(DB_PATH,timeout=5)
+def get_connection(db_path: Path = DEFAULT_DB_PATH):
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path, timeout=5)
     conn.row_factory = sqlite3.Row
     try:
         with conn:
@@ -22,8 +22,8 @@ def get_connection():
     finally:
         conn.close()
 
-def init_db():
-    with get_connection() as conn:
+def init_db(db_path: Path = DEFAULT_DB_PATH):
+    with get_connection(db_path) as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS document_chunks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -55,16 +55,14 @@ class VectorStore:
     - 向量维度必须与查询向量一致，否则余弦相似度无意义。
     - 全表扫描 O(N) 在数据量大时会慢，第 8 周引入 pgvector 后用索引优化。
     """
-    def __init__(self,db_path : Path | None = None):
-        global DB_PATH
-        if db_path is not None:
-            DB_PATH = db_path
-        init_db()
+    def __init__(self, db_path: Path | None = None):
+        self.db_path = db_path or DEFAULT_DB_PATH
+        init_db(self.db_path)
 
     def add_chunks(self, doc_id: str, chunks: list[Chunk], embeddings: list[list[float]]) -> None:
         if len(chunks) != len(embeddings):
             raise ValueError("chunks 与 embeddings 数量必须一致")
-        with get_connection() as conn:
+        with get_connection(self.db_path) as conn:
             for chunk, emb in zip(chunks, embeddings):
                 conn.execute(
                     """
@@ -85,7 +83,7 @@ class VectorStore:
         if top_k <= 0:
             raise ValueError("top_k 必须大于 0")
 
-        with get_connection() as conn:
+        with get_connection(self.db_path) as conn:
              rows = conn.execute(
                 "SELECT id, doc_id, chunk_index, content, embedding FROM document_chunks"
             ).fetchall()
@@ -107,12 +105,12 @@ class VectorStore:
         return scored[:top_k]
 
     def count(self) -> int:
-        with get_connection() as conn:
+        with get_connection(self.db_path) as conn:
             row = conn.execute("SELECT COUNT(*) AS c FROM document_chunks").fetchone()
         return row["c"]
 
     def clear(self) -> None:
-        with get_connection() as conn:
+        with get_connection(self.db_path) as conn:
             conn.execute("DELETE FROM document_chunks")
 
     def delete(self, params: list[int]) -> int:
@@ -120,7 +118,7 @@ class VectorStore:
         if not params:
             return 0
         placeholders = ",".join(["?" for _ in params])
-        with get_connection() as conn:
+        with get_connection(self.db_path) as conn:
             cursor = conn.execute(
                 f"DELETE FROM document_chunks WHERE id IN ({placeholders})",
                 params,
@@ -129,7 +127,7 @@ class VectorStore:
 
     def list_docs(self) -> list[str]:
         """返回所有已导入的 doc_id 列表。"""
-        with get_connection() as conn:
+        with get_connection(self.db_path) as conn:
             rows = conn.execute(
                 "SELECT DISTINCT doc_id FROM document_chunks ORDER BY doc_id"
             ).fetchall()
@@ -137,7 +135,7 @@ class VectorStore:
 
     def delete_doc(self, doc_id: str) -> int:
         """删除指定 doc_id 的所有片段，返回删除行数。"""
-        with get_connection() as conn:
+        with get_connection(self.db_path) as conn:
             cursor = conn.execute(
                 "DELETE FROM document_chunks WHERE doc_id = ?", (doc_id,)
             )
