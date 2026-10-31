@@ -1,0 +1,95 @@
+services:
+  # FastGPT 主服务（从 GitHub Container Registry 拉取）
+  fastgpt:
+    image: ghcr.io/labring/fastgpt:v4.17.0
+    container_name: fastgpt
+    ports:
+      - "3000:3000"
+    environment:
+      - MONGODB_URI=mongodb://fastgpt-mongo:27017/fastgpt
+      - REDIS_URL=redis://fastgpt-redis:6379
+      - MINIO_ENDPOINT=fastgpt-minio:9000
+      - MINIO_ACCESS_KEY=minioadmin
+      - MINIO_SECRET_KEY=minioadmin
+      - MINIO_BUCKET=fastgpt
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - OPENAI_BASE_URL=${OPENAI_BASE_URL}
+      - OPENAI_MODEL_NAME=${MODEL_NAME}
+      - FILE_TOKEN_KEY=${FILE_TOKEN_KEY}
+      - AES256_SECRET_KEY=${AES256_SECRET_KEY}
+      - INVOKE_TOKEN_SECRET=${INVOKE_TOKEN_SECRET}
+      - AIPROXY_API_ENDPOINT=${AIPROXY_API_ENDPOINT}
+      - AIPROXY_API_TOKEN=${AIPROXY_API_TOKEN}
+      - FE_DOMAIN=${FE_DOMAIN}
+      - NODE_ENV=production
+    depends_on:
+      - fastgpt-mongo
+      - fastgpt-redis
+      - fastgpt-aiproxy
+    restart: unless-stopped
+
+  # MongoDB：存储知识库元数据、对话记录
+  fastgpt-mongo:
+    image: mongo:5.0.32
+    container_name: fastgpt-mongo
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongodb_data:/data/db
+    restart: unless-stopped
+
+  # Redis：缓存
+  fastgpt-redis:
+    image: redis:7.2-alpine
+    container_name: fastgpt-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+
+  # AIProxy：代理模型调用
+  fastgpt-aiproxy:
+    image: ghcr.io/labring/aiproxy:v0.7.3
+    container_name: fastgpt-aiproxy
+    ports:
+      - "3001:3001"
+    environment:
+      - ADMIN_KEY=fastgpt-admin-key-2026
+      - SQL_DSN=postgres://postgres:aiproxy@fastgpt-aiproxy-pg:5432/aiproxy
+      - BILLING_ENABLED=false
+    depends_on:
+      - fastgpt-aiproxy-pg
+    restart: unless-stopped
+
+  fastgpt-aiproxy-pg:
+    image: pgvector/pgvector:0.8.0-pg15
+    container_name: fastgpt-aiproxy-pg
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=aiproxy
+      - POSTGRES_DB=aiproxy
+    volumes:
+      - aiproxy_pg_data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  # MinIO：文件对象存储
+  fastgpt-minio:
+    image: elestio/minio:latest
+    container_name: fastgpt-minio
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      - MINIO_ROOT_USER=minioadmin
+      - MINIO_ROOT_PASSWORD=minioadmin
+    command: minio server /data --console-address ":9001"
+    volumes:
+      - minio_data:/data
+    restart: unless-stopped
+
+volumes:
+  mongodb_data:
+  redis_data:
+  aiproxy_pg_data:
+  minio_data:
