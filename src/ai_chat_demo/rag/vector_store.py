@@ -140,3 +140,19 @@ class VectorStore:
                 "DELETE FROM document_chunks WHERE doc_id = ?", (doc_id,)
             )
         return cursor.rowcount
+
+    def list_document_count(self) -> list[dict]:
+            with get_connection(self.db_path) as conn:
+                 rows = conn.execute(
+                    "SELECT doc_id, count(1) as c FROM document_chunks group by doc_id"
+                ).fetchall()
+    
+            result = []
+            for row in rows:
+                result.append(
+                    {
+                        "doc_id":row["doc_id"],            
+                        "count":row["c"]
+                    }
+                )
+            return result

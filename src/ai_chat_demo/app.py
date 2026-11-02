@@ -1,5 +1,5 @@
 
-"""FastAPI + Gradio 应用装配。
+"""FastAPI后端app。
 
 根目录 main.py 与 ai-chat-demo CLI 都从这里创建 app，
 保证开发态和部署态跑的是同一份代码。
@@ -7,14 +7,18 @@
 import json
 from contextlib import asynccontextmanager
 from datetime import date, datetime
-
+from pathlib import Path
+from fastapi.responses import StreamingResponse
 import gradio as gr
 from dotenv import load_dotenv
-from fastapi import FastAPI
 from pydantic import BaseModel, Field, ValidationError
-
 from ai_chat_demo.database import init_db
 from ai_chat_demo.llm_client import Llmclient
+from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi.middleware.cors import CORSMiddleware
+from ai_chat_demo.rag.embedding import SentenceTransformerEmbedding
+from ai_chat_demo.rag.vector_store import VectorStore
+from ai_chat_demo.rag.pipeline import RagPipeline
 
 load_dotenv(encoding="utf-8")  # Load environment variables from a .env file
 
@@ -23,6 +27,34 @@ class OrderInfo(BaseModel):
     quantity: int = Field(gt=0, description="数量必须大于0")
     delivery_city: str = Field(min_length=1, description="交付城市不能为空")
     delivery_date: date
+
+class ChatRequest(BaseModel):
+    question:str = Field(min_length=1,description="用户提问")
+    history: list[dict] = Field(default=[], description="聊天历史，Gradio 格式 [{'role': ..., 'content': ...}, ...]")
+
+class ChatResponse(BaseModel):
+    anwser:str
+    sources:list[dict]
+
+class BusinessRequest(BaseModel):
+    message: str = Field(min_length=1, description="用户消息")
+    history: list[dict] = Field(default=[], description="聊天历史")
+
+class BusinessResponse(BaseModel):
+    response: str
+
+class DocumentInfo(BaseModel):
+    doc_id:str
+    chunks:int
+
+class MessageResponse(BaseModel):
+    message: str
+
+llm = Llmclient()
+
+rag_emb = SentenceTransformerEmbedding()
+rag_store = VectorStore()
+pipe = RagPipeline(embedding_model=rag_emb, vector_store=rag_store, llm_client=llm)
 
 def _normalize_content(content : str) -> dict:
     """把 Gradio 的 content 规整成纯文本。
@@ -68,15 +100,6 @@ def history_to_messages(history: list, message: str) -> list[dict]:
 
 def create_app() -> FastAPI:
     """创建并返回装配好的 FastAPI 应用。"""
-    llm = Llmclient()
-
-    from ai_chat_demo.rag.embedding import SentenceTransformerEmbedding
-    from ai_chat_demo.rag.vector_store import VectorStore
-    from ai_chat_demo.rag.pipeline import RagPipeline
-
-    rag_emb = SentenceTransformerEmbedding()
-    rag_store = VectorStore()
-    pipe = RagPipeline(embedding_model=rag_emb, vector_store=rag_store, llm_client=llm)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -85,15 +108,94 @@ def create_app() -> FastAPI:
 
     app = FastAPI(title="AI Chat Demo", lifespan=lifespan)
 
-    def chat_stream_wrapper(message: str, history: list):
-        messages = history_to_messages(history, message)
+    # CORS 允许前端跨域访问
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],  # Vue 前端地址
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
-        partial_text = ""
-        for chunk in llm.chat_stream(messages):
-            partial_text += chunk
-            yield partial_text
+    @app.get("/")
+    async def root():
+        return {"message": "AI Chat Demo API", "version": "0.7.0"}
 
-    def extract_json_handler(input_text: str):
+    @app.get("/health")
+    async def health():
+        return {"status": "ok", "docs": rag_store.count()}
+
+    @app.post("/api/chat",response_model=ChatResponse)
+    async def chat_rag(req:ChatRequest):
+        try:
+            # 构造带历史的 messages，作为上下文前缀传给 RAG 问答
+            messages = history_to_messages(req.history, req.question)
+            # 这里把历史消息拼入问题前，让模型有上下文
+            context_parts = []
+            for m in messages[:-1]:  # 除最后一条用户问题外，其余作为上下文
+                role = m["role"]
+                content = m["content"]
+                context_parts.append(f"[{role}] {content}")
+            context_str = "\n".join(context_parts)
+            full_question = f"{context_str}\n\n[用户] {req.question}"
+            result = pipe.answer(full_question.strip(),top_k=5)
+
+            return ChatResponse(anwser=result["answer"],sources=result["sources"])
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @app.post("/api/documents")
+    async def upload_document(file:UploadFile = File(...)):
+        """上传知识库文档"""
+        if not file.filename:
+            raise HTTPException(status_code=400, detail="未选择文件")
+
+        suffix = Path(file.filename).suffix.lower()
+        if suffix not in (".txt", ".md", ".markdown", ".csv"):
+            raise HTTPException(status_code=400, detail="不支持的文件类型")
+
+        tmp_dir = Path("data/uploads")
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = tmp_dir / file.filename
+
+        content = await file.read()
+        tmp_path.write_bytes(content)
+
+        try:
+            n = pipe.ingest(str(tmp_path),doc_id=file.filename)
+            return MessageResponse(f"导入成功，共{n}个片段")
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @app.get("/api/documents",response_model=list[DocumentInfo])
+    async def list_documents():
+        """列出导入文档"""
+        docs = rag_store.list_document_count()
+        return [DocumentInfo(d["doc_id"],d["c"]) for d in docs]
+                
+    @app.post("/api/documents/{doc_id}",response_model=MessageResponse)
+    async def delete_document(doc_id:str):
+        try:
+            n = rag_store.delete_doc(doc_id)
+            if n == 0:
+                raise HTTPException(status_code=404,detail=f"文档{doc_id}不存在")
+            return MessageResponse(f"删除成功，共{n}个片段")
+        except HTTPException as e:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=500,detail=str(e))
+
+    @app.post("/api/chat/stream")
+    async def chat_stream(req:ChatRequest):
+        """返回流式对象"""
+        async def event_generator():
+            messages = history_to_messages(req.history,req.question)
+            for chunk in llm.chat_stream(messages):
+                yield f"data:{chunk}\n\n"
+        return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+    @app.post("/api/extract")
+    async def extract_json(input_text: str):
         messages = [
             {
                 "role": "system",
@@ -133,146 +235,24 @@ def create_app() -> FastAPI:
             errors = e.errors()
 
             if any(err["type"] == "json_invalid" for err in errors):
-                return "模型输出格式异常，请重试。"
+                return  {"error": "模型输出格式异常，请重试。"}
 
             details = ";".join(
                 f"{'.'.join(str(x) for x in err['loc'])} : {err['msg']}"
                 for err in errors
             )
-            return f"订单数据校验失败: {details}"
+            return {"error": f"订单数据校验失败: {details}"}
         except Exception:
-            return "AI服务暂不可用，请稍后重试。"
+            return {"error": "AI服务暂不可用，请稍后重试。"}
 
-    def business_handler(message: str, history: list):
-        messages = history_to_messages(history, message)
-        return llm.chat_with_tools(messages)
-
-    with gr.Blocks() as demo:
-        gr.Markdown("AI 应用工程师 1-4 周 Demo")
-        with gr.Tabs():
-            with gr.TabItem("普通对话"):
-                gr.ChatInterface(
-                    fn=chat_stream_wrapper,
-                    title="对话助手",
-                    description="带异常捕获、自动重试",
-                )
-
-            with gr.TabItem("结构化输出"):
-                text_in = gr.Textbox(
-                    label="输入文本",
-                    lines=6,
-                    placeholder="例如：我要买 10 台显示器，下周一送到上海",
-                )
-                text_out = gr.Textbox(label="输出 JSON", lines=8)
-                btn = gr.Button("提取信息")
-                btn.click(fn=extract_json_handler, inputs=text_in, outputs=text_out)
-
-            with gr.TabItem("业务助手"):
-                gr.ChatInterface(
-                    fn=business_handler,
-                    title="订单/库存助手",
-                    description="可查询订单、库存，并创建新订单",
-                )
-            with gr.TabItem("知识库问答"):
-                with gr.Row():
-                    with gr.Column(scale=1):
-                        gr.Markdown("### 文档管理")
-                        file_upload = gr.File(
-                            label="上传知识库文档 (.txt/.md)",
-                            file_count="multiple",
-                        )
-                        btn_ingest = gr.Button("导入选中文档", variant="primary")
-                        ingest_msg = gr.Textbox(label="导入结果", interactive=False)
-                        doc_list = gr.Dataframe(
-                            headers=["doc_id", "chunks"],
-                            label="已导入文档",
-                            interactive=False,
-                        )
-                        btn_refresh = gr.Button("刷新列表")
-
-                    with gr.Column(scale=2):
-                        gr.Markdown("### 提问")
-                        kb_question = gr.Textbox(
-                            label="提出问题",
-                            lines=3,
-                            placeholder="例如：年假政策是什么？报销流程如何？",
-                        )
-                        btn_ask = gr.Button("提问", variant="primary")
-                        kb_answer = gr.Textbox(
-                            label="AI 回答",
-                            lines=8,
-                            interactive=False,
-                        )
-                        kb_sources = gr.Textbox(
-                            label="引用来源",
-                            lines=6,
-                            interactive=False,
-                        )
-
-                def _kb_list_rows():
-                    docs = pipe.vector_store.list_docs()
-                    rows = []
-                    from ai_chat_demo.rag.vector_store import get_connection
-                    for d in docs:
-                        with get_connection() as conn:
-                            cnt = conn.execute(
-                                "SELECT COUNT(*) AS c FROM document_chunks WHERE doc_id = ?",
-                                (d,),
-                            ).fetchone()["c"]
-                        rows.append([d, cnt])
-                    return rows
-
-                def kb_ingest_handler(files):
-                    if not files:
-                        return "请先选择文件", []
-                    total = 0
-                    msg_parts = []
-                    from pathlib import Path
-                    for f in files:
-                        try:
-                            # Gradio 可能传入文件对象（有 .name），也可能直接传入路径字符串
-                            if hasattr(f, "name"):
-                                path = f.name
-                            else:
-                                path = str(f)
-                            name = Path(path).name  # 只用文件名做 doc_id，避免完整路径
-                            n = pipe.ingest(path, doc_id=name)
-                            total += n
-                            msg_parts.append(f"{name}: {n} 片段")
-                        except Exception as e:
-                            msg_parts.append(f"{f}: 导入失败 - {e}")
-                    return "\n".join(msg_parts) + f"\n\n共计 {total} 片段", _kb_list_rows()
-
-                def kb_list_handler():
-                    return _kb_list_rows()
-
-                def kb_answer_handler(question: str):
-                    if not question or not question.strip():
-                        return "请输入问题", ""
-                    result = pipe.answer(question.strip(), top_k=5)
-                    answer = result["answer"]
-                    sources = result["sources"]
-                    if not sources:
-                        src_text = "（无引用来源，知识库中未找到相关文档）"
-                    else:
-                        lines = []
-                        for s in sources:
-                            lines.append(
-                                f"[{s['doc_id']}#chunk{s['chunk_index']}] score={s['score']}\n{s['content'][:120]}..."
-                            )
-                        src_text = "\n\n".join(lines)
-                    return answer, src_text
-
-                btn_ingest.click(
-                    fn=kb_ingest_handler,
-                    inputs=file_upload,
-                    outputs=[ingest_msg, doc_list],
-                )
-                btn_refresh.click(fn=kb_list_handler, outputs=doc_list)
-                btn_ask.click(
-                    fn=kb_answer_handler,
-                    inputs=kb_question,
-                    outputs=[kb_answer, kb_sources],
-                )
-
-    return gr.mount_gradio_app(app, demo, path="/")
+    @app.post("/api/business",response_model=BusinessResponse)
+    async def business_handler(req:BusinessRequest):
+        """订单/库存业务助手，支持 Tool Calling。"""
+        try:
+            messages = history_to_messages(req.history, req.message)
+            result = llm.chat_with_tools(messages)
+            return BusinessResponse(response=result)
+        except Exception as e:
+            raise HTTPException(status_code=500,detail=str(e))
+        
+    return app
