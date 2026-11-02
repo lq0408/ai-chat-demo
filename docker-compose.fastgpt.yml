@@ -6,7 +6,7 @@ services:
     ports:
       - "3000:3000"
     environment:
-      - MONGODB_URI=mongodb://fastgpt-mongo:27017/fastgpt
+      - MONGODB_URI=mongodb://fastgpt-mongo:27017/fastgpt?replicaSet=rs0
       - REDIS_URL=redis://fastgpt-redis:6379
       - MINIO_ENDPOINT=fastgpt-minio:9000
       - MINIO_ACCESS_KEY=minioadmin
@@ -26,9 +26,45 @@ services:
       - fastgpt-mongo
       - fastgpt-redis
       - fastgpt-aiproxy
+      - fastgpt-pg
     restart: unless-stopped
 
   # MongoDB：存储知识库元数据、对话记录
+  fastgpt-pg:
+    image: pgvector/pgvector:0.8.0-pg15
+    container_name: fastgpt-pg
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=fastgpt
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  fastgpt-code-sandbox:
+    image: ghcr.io/labring/fastgpt-code-sandbox:v4.17.0
+    container_name: fastgpt-code-sandbox
+    environment:
+      - SANDBOX_TOKEN=codesandbox
+      - SANDBOX_POOL_SIZE=2
+    restart: unless-stopped
+  fastgpt-plugin:
+    image: ghcr.io/labring/fastgpt-plugin:v1.1.4
+    container_name: fastgpt-plugin
+    environment:
+      - AUTH_TOKEN=${PLUGIN_TOKEN}
+      - PORT=3004
+      - FASTGPT_BASE_URL=http://fastgpt:3000
+      - MONGODB_URI=mongodb://fastgpt-mongo:27017/fastgpt?replicaSet=rs0
+      - REDIS_URL=redis://fastgpt-redis:6379
+      - STORAGE_S3_ENDPOINT=http://fastgpt-minio:9000
+    depends_on:
+      - fastgpt
+      - fastgpt-mongo
+      - fastgpt-redis
+      - fastgpt-minio
+    restart: unless-stopped
+
   fastgpt-mongo:
     image: mongo:5.0.32
     container_name: fastgpt-mongo
@@ -36,6 +72,7 @@ services:
       - "27017:27017"
     volumes:
       - mongodb_data:/data/db
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
     restart: unless-stopped
 
   # Redis：缓存
@@ -53,7 +90,7 @@ services:
     image: ghcr.io/labring/aiproxy:v0.7.3
     container_name: fastgpt-aiproxy
     ports:
-      - "3001:3001"
+      - "3001:3000"
     environment:
       - ADMIN_KEY=fastgpt-admin-key-2026
       - SQL_DSN=postgres://postgres:aiproxy@fastgpt-aiproxy-pg:5432/aiproxy
@@ -67,7 +104,7 @@ services:
     container_name: fastgpt-aiproxy-pg
     environment:
       - POSTGRES_USER=postgres
-      - POSTGRES_PASSWORD=aiproxy
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
       - POSTGRES_DB=aiproxy
     volumes:
       - aiproxy_pg_data:/var/lib/postgresql/data
@@ -92,4 +129,5 @@ volumes:
   mongodb_data:
   redis_data:
   aiproxy_pg_data:
+  pg_data:
   minio_data:
