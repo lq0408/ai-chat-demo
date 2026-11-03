@@ -9,6 +9,8 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime
 from pathlib import Path
 from fastapi.responses import StreamingResponse
+from starlette.concurrency import run_in_threadpool
+from uuid import uuid4
 import gradio as gr
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, ValidationError
@@ -104,7 +106,11 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         init_db()
-        yield
+        try:
+            yield
+        finally:
+            # 应用退出时释放 AsyncOpenAI 内部的 HTTP 连接池。
+            await llm.aclose()
 
     app = FastAPI(title="AI Chat Demo", lifespan=lifespan)
 
@@ -123,7 +129,8 @@ def create_app() -> FastAPI:
 
     @app.get("/health")
     async def health():
-        return {"status": "ok", "docs": rag_store.count()}
+        docs = await run_in_threadpool(rag_store.count)
+        return {"status": "ok", "docs": docs}
 
     @app.post("/api/chat",response_model=ChatResponse)
     async def chat_rag(req:ChatRequest):
@@ -138,7 +145,7 @@ def create_app() -> FastAPI:
                 context_parts.append(f"[{role}] {content}")
             context_str = "\n".join(context_parts)
             full_question = f"{context_str}\n\n[用户] {req.question}"
-            result = pipe.answer(full_question.strip(),top_k=5)
+            result = await run_in_threadpool(pipe.answer, full_question.strip(), top_k=5)
 
             return ChatResponse(anwser=result["answer"],sources=result["sources"])
         except Exception as e:
@@ -154,29 +161,31 @@ def create_app() -> FastAPI:
         if suffix not in (".txt", ".md", ".markdown", ".csv"):
             raise HTTPException(status_code=400, detail="不支持的文件类型")
 
-        tmp_dir = Path("data/uploads")
+        tmp_dir = Path(__file__).parent[2]/"data"/"uploads"
         tmp_dir.mkdir(parents=True, exist_ok=True)
-        tmp_path = tmp_dir / file.filename
+        tmp_path = tmp_dir / f"{uuid4().hex}{suffix}"
 
         content = await file.read()
         tmp_path.write_bytes(content)
 
         try:
-            n = pipe.ingest(str(tmp_path),doc_id=file.filename)
+            n = await run_in_threadpool(pipe.ingest, str(tmp_path), doc_id=file.filename)
             return MessageResponse(f"导入成功，共{n}个片段")
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
     @app.get("/api/documents",response_model=list[DocumentInfo])
     async def list_documents():
         """列出导入文档"""
-        docs = rag_store.list_document_count()
+        docs = await run_in_threadpool(rag_store.list_document_count)
         return [DocumentInfo(d["doc_id"],d["c"]) for d in docs]
                 
     @app.post("/api/documents/{doc_id}",response_model=MessageResponse)
     async def delete_document(doc_id:str):
         try:
-            n = rag_store.delete_doc(doc_id)
+            n = await run_in_threadpool(rag_store.delete_doc, doc_id)
             if n == 0:
                 raise HTTPException(status_code=404,detail=f"文档{doc_id}不存在")
             return MessageResponse(f"删除成功，共{n}个片段")
@@ -188,11 +197,18 @@ def create_app() -> FastAPI:
     @app.post("/api/chat/stream")
     async def chat_stream(req:ChatRequest):
         """返回流式对象"""
+        messages = history_to_messages(req.history, req.question)
+
+        # 底层使用 AsyncOpenAI，整个模型流式请求和 SSE 输出都是异步的。
         async def event_generator():
-            messages = history_to_messages(req.history,req.question)
-            for chunk in llm.chat_stream(messages):
+            async for chunk in llm.achat_stream(messages):
                 yield f"data:{chunk}\n\n"
-        return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.post("/api/extract")
     async def extract_json(input_text: str):
@@ -225,7 +241,9 @@ def create_app() -> FastAPI:
             }
         ]
         try:
-            result = llm.chat_normal(messages, response_format={"type": "json_object"})
+            result = await run_in_threadpool(
+                llm.chat_normal, messages, response_format={"type": "json_object"}
+            )
             # chat_normal 可能返回非 JSON 的错误字符串（如“模型未返回内容…”），直接透传
             if isinstance(result, str) and not result.lstrip().startswith("{"):
                 return result
@@ -250,7 +268,7 @@ def create_app() -> FastAPI:
         """订单/库存业务助手，支持 Tool Calling。"""
         try:
             messages = history_to_messages(req.history, req.message)
-            result = llm.chat_with_tools(messages)
+            result = await run_in_threadpool(llm.chat_with_tools, messages)
             return BusinessResponse(response=result)
         except Exception as e:
             raise HTTPException(status_code=500,detail=str(e))

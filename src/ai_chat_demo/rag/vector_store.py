@@ -16,6 +16,8 @@ def get_connection(db_path: Path = DEFAULT_DB_PATH):
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path, timeout=5)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA synchronous = NORMAL")
     try:
         with conn:
             yield conn
@@ -24,6 +26,8 @@ def get_connection(db_path: Path = DEFAULT_DB_PATH):
 
 def init_db(db_path: Path = DEFAULT_DB_PATH):
     with get_connection(db_path) as conn:
+        # WAL 允许读操作与写事务并行，减少知识库查询被导入任务阻塞的概率。
+        conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS document_chunks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -62,21 +66,25 @@ class VectorStore:
     def add_chunks(self, doc_id: str, chunks: list[Chunk], embeddings: list[list[float]]) -> None:
         if len(chunks) != len(embeddings):
             raise ValueError("chunks 与 embeddings 数量必须一致")
+        rows = [
+            (
+                doc_id,
+                chunk.index,
+                chunk.content,
+                json.dumps(emb, ensure_ascii=False),
+            )
+            for chunk, emb in zip(chunks, embeddings)
+        ]
         with get_connection(self.db_path) as conn:
-            for chunk, emb in zip(chunks, embeddings):
-                conn.execute(
-                    """
-                    INSERT INTO document_chunks
-                        (doc_id, chunk_index, content, embedding)
-                    VALUES (?, ?, ?, ?)
-                    """,
-                    (
-                        doc_id,
-                        chunk.index,
-                        chunk.content,
-                        json.dumps(emb, ensure_ascii=False),
-                    ),
-                )
+            # executemany 将批量导入放在同一个事务内，避免每个片段单独提交。
+            conn.executemany(
+                """
+                INSERT INTO document_chunks
+                    (doc_id, chunk_index, content, embedding)
+                VALUES (?, ?, ?, ?)
+                """,
+                rows,
+            )
 
     def search(self,query_embedding : list[float], top_k : int = 5) -> list[dict]:
         """返回与查询向量最相似的 top_k 个片段。"""

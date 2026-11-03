@@ -1,7 +1,8 @@
 import os
 import time
 import json
-from openai import APIStatusError, OpenAI
+import asyncio
+from openai import APIStatusError, AsyncOpenAI, OpenAI
 from openai import APIError, APIConnectionError, AuthenticationError, RateLimitError
 from dotenv import load_dotenv
 from ai_chat_demo.tools import execute_tool_function, TOOL_SCHEMAS
@@ -14,16 +15,29 @@ class Llmclient:
         self.base_url = os.getenv("BASE_URL")
         self.model = os.getenv("MODEL_NAME")
         #请求配置
-        self.timeout = 10  # 请求超时时间，单位为秒
-        self.max_retry = 2  # 最大重试次数
-        self.max_length = 256000  # 最大输入长度
+        # 模型首 token 和长文本生成可能超过 10 秒；允许通过环境变量调整。
+        self.timeout = float(os.getenv("LLM_TIMEOUT_SECONDS", "120"))
+        self.max_retry = int(os.getenv("LLM_MAX_RETRY", "2"))
+        # max_tokens 是输出上限，不是输入长度；避免误设为 256k 导致请求异常/过量生成。
+        self.max_length = int(os.getenv("LLM_MAX_TOKENS", "4096"))
         self.max_tools_execute = 5 #工具最大循环次数
         self.temparature = 0.7  # 温度参数，控制生成文本的随机性
+        # 同步客户端继续供普通问答、工具调用和 Gradio 使用。
         self.client = OpenAI(
-            api_key = self.api_key,
-            base_url = self.base_url,
-            timeout = self.timeout
+            api_key=self.api_key,
+            base_url=self.base_url,
+            timeout=self.timeout,
         )
+        # 异步客户端专门用于 FastAPI 的异步流式接口。
+        self.async_client = AsyncOpenAI(
+            api_key=self.api_key,
+            base_url=self.base_url,
+            timeout=self.timeout,
+        )
+
+    async def aclose(self):
+        """关闭异步 HTTP 客户端，释放连接池资源。"""
+        await self.async_client.close()
 
     def chat_normal(self, messages: list,response_format = None):
         kwargs = {
@@ -99,6 +113,75 @@ class Llmclient:
             except Exception as e:
                 yield f"未知错误: {str(e)}"
                 return
+
+    async def achat_stream(self, messages: list):
+        """异步流式调用模型。
+
+        这是一个异步生成器：底层使用 AsyncOpenAI 异步请求，
+        每收到一个文本片段就 yield 给 FastAPI，不必等待完整回答。
+        """
+        attempt = 0
+
+        while attempt <= self.max_retry:
+            stream = None
+            produced = False
+
+            try:
+                # create 本身需要 await；stream=True 返回异步流对象。
+                stream = await self.async_client.chat.completions.create(
+                    model=self.model,
+                    messages=messages,
+                    stream=True,
+                    temperature=self.temparature,
+                    max_tokens=self.max_length,
+                )
+
+                # AsyncOpenAI 的流必须用 async for 遍历。
+                async for chunk in stream:
+                    if chunk.choices and chunk.choices[0].delta.content:
+                        produced = True
+                        yield chunk.choices[0].delta.content
+
+                if not produced:
+                    yield "模型未返回内容，请重试或调整 max_tokens"
+                return
+
+            except AuthenticationError as e:
+                yield f"认证错误: {str(e)}"
+                return
+
+            except (APIConnectionError, RateLimitError) as e:
+                attempt += 1
+                # 已经输出过内容就不能从头重试，否则前端会收到重复文本。
+                if produced or attempt > self.max_retry:
+                    yield f"网络/限流异常: {str(e)}"
+                    return
+                await asyncio.sleep(1)
+
+            except APIStatusError as e:
+                if e.status_code is not None and e.status_code >= 500 and not produced:
+                    attempt += 1
+                    if attempt <= self.max_retry:
+                        await asyncio.sleep(2 ** attempt)
+                        continue
+                yield f"服务错误: {e.status_code} {str(e)}"
+                return
+
+            except APIError as e:
+                yield f"API错误: {str(e)}"
+                return
+
+            except Exception as e:
+                yield f"未知错误: {str(e)}"
+                return
+
+            finally:
+                # 正常结束、异常或客户端取消生成时，都尽量释放 HTTP 流连接。
+                if stream is not None:
+                    try:
+                        await stream.close()
+                    except Exception:
+                        pass
 
     def chat_with_tools(self, messages: list):
         """处理工具调用，并将工具执行结果交回模型。"""

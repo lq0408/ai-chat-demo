@@ -14,6 +14,8 @@ def get_connection():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=5)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA synchronous = NORMAL")
     conn.execute("PRAGMA foreign_keys = ON")
     try:
         with conn:
@@ -24,6 +26,8 @@ def get_connection():
 def init_db():
     """创建数据表，并初始化示例商品。"""
     with get_connection() as conn:
+        # WAL 让订单查询与写入并发时减少读写互相阻塞。
+        conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS products (
                 product_id INTEGER PRIMARY KEY,

@@ -4,6 +4,7 @@ import itertools
 import os
 import hashlib
 import math
+import threading
 from abc import ABC, abstractmethod
 
 from dotenv import load_dotenv
@@ -55,6 +56,7 @@ class SentenceTransformerEmbedding(EmbeddingModel):
     """
     _shared_model = None  # 类级别缓存
     _shared_model_name = None
+    _model_lock = threading.Lock()
 
     def __init__(
         self,
@@ -71,12 +73,16 @@ class SentenceTransformerEmbedding(EmbeddingModel):
         self.query_prefix = "为这个句子生成表示以用于检索相关文章："
         
     def _load_model(self):
-        # 如果模型名没变，复用已加载的模型
-        if SentenceTransformerEmbedding._shared_model is None or SentenceTransformerEmbedding._shared_model_name != self.model_name:
-            from sentence_transformers import SentenceTransformer
-            SentenceTransformerEmbedding._shared_model = SentenceTransformer(self.model_name)
-            SentenceTransformerEmbedding._shared_model_name = self.model_name
-        self._model = SentenceTransformerEmbedding._shared_model
+        # 首次加载模型通常很重；锁避免并发首请求重复加载多份模型占满内存。
+        with SentenceTransformerEmbedding._model_lock:
+            if (
+                SentenceTransformerEmbedding._shared_model is None
+                or SentenceTransformerEmbedding._shared_model_name != self.model_name
+            ):
+                from sentence_transformers import SentenceTransformer
+                SentenceTransformerEmbedding._shared_model = SentenceTransformer(self.model_name)
+                SentenceTransformerEmbedding._shared_model_name = self.model_name
+            self._model = SentenceTransformerEmbedding._shared_model
         return self._model
 
     def _preprocess_text(self, text: str) -> str:
