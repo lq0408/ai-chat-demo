@@ -11,3 +11,5 @@ data/
 .pytest_cache
 .playwright-mcp
 .env.fastgpt
+node_modules
+dist

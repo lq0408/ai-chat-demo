@@ -11,14 +11,13 @@ from pathlib import Path
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from uuid import uuid4
-import gradio as gr
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, ValidationError
 from ai_chat_demo.database import init_db
 from ai_chat_demo.llm_client import Llmclient
 from fastapi import FastAPI, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
-from ai_chat_demo.rag.embedding import SentenceTransformerEmbedding
+from ai_chat_demo.rag.embedding import LocalFallbackEmbedding
 from ai_chat_demo.rag.vector_store import VectorStore
 from ai_chat_demo.rag.pipeline import RagPipeline
 
@@ -31,16 +30,19 @@ class OrderInfo(BaseModel):
     delivery_date: date
 
 class ChatRequest(BaseModel):
-    question:str = Field(min_length=1,description="用户提问")
-    history: list[dict] = Field(default=[], description="聊天历史，Gradio 格式 [{'role': ..., 'content': ...}, ...]")
+    question: str = Field(min_length=1, description="用户提问")
+    history: list[dict] = Field(default_factory=list, description="聊天历史，Gradio 格式 [{'role': ..., 'content': ...}, ...]")
+
+class ExtractRequest(BaseModel):
+    input_text: str = Field(min_length=1, description="待提取的订单文本")
 
 class ChatResponse(BaseModel):
-    anwser:str
+    answer:str
     sources:list[dict]
 
 class BusinessRequest(BaseModel):
     message: str = Field(min_length=1, description="用户消息")
-    history: list[dict] = Field(default=[], description="聊天历史")
+    history: list[dict] = Field(default_factory=list, description="聊天历史")
 
 class BusinessResponse(BaseModel):
     response: str
@@ -54,7 +56,7 @@ class MessageResponse(BaseModel):
 
 llm = Llmclient()
 
-rag_emb = SentenceTransformerEmbedding()
+rag_emb = LocalFallbackEmbedding(dim=128, ngram=3)
 rag_store = VectorStore()
 pipe = RagPipeline(embedding_model=rag_emb, vector_store=rag_store, llm_client=llm)
 
@@ -147,11 +149,11 @@ def create_app() -> FastAPI:
             full_question = f"{context_str}\n\n[用户] {req.question}"
             result = await run_in_threadpool(pipe.answer, full_question.strip(), top_k=5)
 
-            return ChatResponse(anwser=result["answer"],sources=result["sources"])
+            return ChatResponse(answer=result["answer"],sources=result["sources"])
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
-    @app.post("/api/documents")
+    @app.post("/api/documents/upload")
     async def upload_document(file:UploadFile = File(...)):
         """上传知识库文档"""
         if not file.filename:
@@ -161,7 +163,7 @@ def create_app() -> FastAPI:
         if suffix not in (".txt", ".md", ".markdown", ".csv"):
             raise HTTPException(status_code=400, detail="不支持的文件类型")
 
-        tmp_dir = Path(__file__).parent[2]/"data"/"uploads"
+        tmp_dir = Path(__file__).resolve().parents[2] / "data" / "uploads"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         tmp_path = tmp_dir / f"{uuid4().hex}{suffix}"
 
@@ -170,48 +172,59 @@ def create_app() -> FastAPI:
 
         try:
             n = await run_in_threadpool(pipe.ingest, str(tmp_path), doc_id=file.filename)
-            return MessageResponse(f"导入成功，共{n}个片段")
+            return MessageResponse(message=f"导入成功，共{n}个片段")
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
         finally:
             tmp_path.unlink(missing_ok=True)
 
-    @app.get("/api/documents",response_model=list[DocumentInfo])
+    @app.get("/api/documents/list", response_model=list[DocumentInfo])
     async def list_documents():
         """列出导入文档"""
         docs = await run_in_threadpool(rag_store.list_document_count)
-        return [DocumentInfo(d["doc_id"],d["c"]) for d in docs]
+        result = []
+        for d in docs:
+            result.append(DocumentInfo(doc_id=d["doc_id"], chunks=d["count"]))
+        return result
                 
-    @app.post("/api/documents/{doc_id}",response_model=MessageResponse)
+    @app.post("/api/documents/delete/{doc_id}",response_model=MessageResponse)
     async def delete_document(doc_id:str):
         try:
             n = await run_in_threadpool(rag_store.delete_doc, doc_id)
             if n == 0:
                 raise HTTPException(status_code=404,detail=f"文档{doc_id}不存在")
-            return MessageResponse(f"删除成功，共{n}个片段")
+            return MessageResponse(message=f"删除成功，共{n}个片段")
         except HTTPException as e:
             raise
         except Exception as e:
             raise HTTPException(status_code=500,detail=str(e))
 
     @app.post("/api/chat/stream")
-    async def chat_stream(req:ChatRequest):
-        """返回流式对象"""
+    async def chat_stream(req: ChatRequest):
+        """返回流式对象（SSE）。"""
         messages = history_to_messages(req.history, req.question)
 
-        # 底层使用 AsyncOpenAI，整个模型流式请求和 SSE 输出都是异步的。
         async def event_generator():
+            # JSON 编码每个文本片段，避免回答中的换行破坏 SSE 消息边界。
             async for chunk in llm.achat_stream(messages):
-                yield f"data:{chunk}\n\n"
+                payload = json.dumps({"content": chunk}, ensure_ascii=False)
+                yield f"data: {payload}\n\n"
+
+            # 明确通知前端流已正常结束。
+            yield "data: [DONE]\n\n"
 
         return StreamingResponse(
             event_generator(),
             media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
         )
 
     @app.post("/api/extract")
-    async def extract_json(input_text: str):
+    async def extract_json(req: ExtractRequest):
+        input_text = req.input_text
         messages = [
             {
                 "role": "system",

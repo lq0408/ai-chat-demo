@@ -1,0 +1,92 @@
+const API_BASE = ''
+
+const request = async (url, options = {}) => {
+  const res = await fetch(`${API_BASE}${url}`, {
+    headers: { 'Content-Type': 'application/json' },
+    ...options,
+  })
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`)
+  }
+  return res.json()
+}
+
+/**
+ * 普通对话（流式）
+ * @param {string} message - 用户消息
+ * @param {Array} history - 历史消息 [{role, content}, ...]
+ */
+export const chatStream = (question, history) => {
+  return fetch(`${API_BASE}/api/chat/stream`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ question, history }),
+  })
+}
+
+/**
+ * 结构化输出（订单提取）
+ * @param {string} inputText - 用户输入文本
+ */
+export const extractJson = (inputText) => {
+  return request('/api/extract', {
+    method: 'POST',
+    body: JSON.stringify({ input_text: inputText }),
+  })
+}
+
+/**
+ * 业务助手（Tool Calling）
+ * @param {string} message - 用户消息
+ * @param {Array} history - 历史消息
+ */
+export const businessHandler = (message, history) => {
+  return fetch(`${API_BASE}/api/business`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message, history }),
+  })
+}
+
+/**
+ * 知识库问答（RAG）
+ * @param {string} question - 用户问题
+ * @param {Array} history - 历史消息
+ */
+export const chatRag = (question, history) => {
+  return fetch(`${API_BASE}/api/chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ question, history }),
+  })
+}
+
+/**
+ * 上传文档
+ * @param {File} file - 上传的文件
+ */
+export const uploadDocument = (file) => {
+  const formData = new FormData()
+  formData.append('file', file)
+  return fetch(`${API_BASE}/api/documents/upload`, {
+    method: 'POST',
+    body: formData,
+  })
+}
+
+/**
+ * 获取已导入文档列表
+ */
+export const listDocuments = () => {
+  return request('/api/documents/list')
+}
+
+/**
+ * 删除文档
+ * @param {string} docId - 文档 ID
+ */
+export const deleteDocument = (docId) => {
+  return fetch(`${API_BASE}/api/documents/delete/${encodeURIComponent(docId)}`, {
+    method: 'POST',
+  })
+}
