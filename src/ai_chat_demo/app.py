@@ -20,6 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from ai_chat_demo.rag.embedding import LocalFallbackEmbedding
 from ai_chat_demo.rag.vector_store import VectorStore
 from ai_chat_demo.rag.pipeline import RagPipeline
+from ai_chat_demo.pg_routes import router as pg_router
 
 load_dotenv(encoding="utf-8")  # Load environment variables from a .env file
 
@@ -113,6 +114,8 @@ def create_app() -> FastAPI:
         finally:
             # 应用退出时释放 AsyncOpenAI 内部的 HTTP 连接池。
             await llm.aclose()
+            from ai_chat_demo.pg_db import close_pool
+            close_pool()
 
     app = FastAPI(title="AI Chat Demo", lifespan=lifespan)
 
@@ -124,6 +127,9 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    # pg版本的路由
+    app.include_router(pg_router)
 
     @app.get("/")
     async def root():

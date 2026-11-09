@@ -15,6 +15,9 @@ FastAPI + Gradio + Qwen 实现的 AI 应用入门项目，覆盖结构化输出�
 - Gradio 6.29（Web UI）
 - OpenAI SDK 0.x（对接 OpenRouter 兼容接口）
 - SQLite（Python 标准库）
+- PostgreSQL + pgvector（第 8 周：知识库持久化与向量检索）
+- psycopg2-binary（Python PostgreSQL 驱动）
+- Vue 3 + Vite + Element Plus（第 7–8 周：前端界面）
 - Pydantic v2
 
 ## 快速开始
@@ -83,10 +86,34 @@ ai-chat-demo/
 │       ├── embedding.py     # 向量化（EmbeddingModel 接口 + 本地兜底）
 │       ├── vector_store.py  # SQLite 向量库 + Top-K 检索
 │       └── pipeline.py      # RAG 管道编排（ingest/search/answer）
+│   ├── pg_db.py              # 第 8 周：PostgreSQL 连接池
+│   ├── pg_models.py          # 第 8 周：Pydantic v2 分层 Schema
+│   ├── pg_service.py         # 第 8 周：业务服务层（会话/文档/RAG/订单）
+│   └── pg_routes.py          # 第 8 周：FastAPI 路由层（/api/v1）
+├── docs/
+│   └── schema.sql            # 第 8 周：PostgreSQL + pgvector 建表脚本
+├── frontend/
+│   ├── package.json          # 第 7–8 周：Vue 3 前端依赖
+│   ├── vite.config.js        # 第 7–8 周：Vite 配置 + /api 代理
+│   ├── index.html
+│   └── src/
+│       ├── main.js
+│       ├── App.vue
+│       ├── router/index.js
+│       ├── api/api-v1.js     # 第 8 周：/api/v1 前端请求封装
+│       └── views/
+│           ├── PgChatView.vue    # 第 8 周：基于 pgvector 的 RAG 聊天界面
+│           ├── PgKnowledgeView.vue # 第 8 周：文档上传与管理界面
+│           ├── ChatView.vue      # 第 7 周：原有聊天界面
+│           ├── KnowledgeView.vue # 第 7 周：原有知识库界面
+│           ├── ExtractView.vue   # 第 3 周：结构化输出界面
+│           ├── BusinessView.vue  # 第 4 周：业务助手界面
+│           └── StreamView.vue    # 第 2 周：流式对话界面
 ├── tests/
 │   ├── test_tools.py        # 第 4 周：工具调用测试
 │   ├── test_rag.py          # 第 5 周：RAG 单元测试（12 个用例）
-│   └── test_rag_qa.py       # 第 6 周：RAG 问答测试
+│   ├── test_rag_qa.py       # 第 6 周：RAG 问答测试
+│   └── test_pg_api.py       # 第 8 周：PostgreSQL 路由接口测试
 ├── data/
 │   └── knowledge/           # 第 6 周：知识库测试文档
 │       ├── employee_handbook.txt
@@ -163,9 +190,9 @@ arguments 分散在后续 chunk），需要额外累积拼接，是下一步的�
 
 - [ ] 流式输出 + 工具调用（增量 \`tool_calls\` 拼接）
 - [x] RAG 知识库（文档解析 → 切片 → 向量检索）
-- [ ] Vue 3 前端替换 Gradio
-- [ ] PostgreSQL + pgvector 持久化
-- [ ] Docker 部署
+- [x] Vue 3 前端替换 Gradio
+- [x] PostgreSQL + pgvector 持久化
+- [ ] Docker 部署（第 9 周）
 
 ## 第 5–6 周：手写基础 RAG 与企业知识库
 
@@ -223,6 +250,73 @@ uv run python -m unittest tests.test_tools -v
 
 第 5–6 周 Embedding 默认使用 `LocalFallbackEmbedding`（本地哈希向量，¥0，无网络依赖）；Qwen 仅用于生成最终答案，走 OpenAI 兼容接口，按实际调用计费.
 
+
+## 第 8 周：PostgreSQL + pgvector + 产品化
+
+### 本周目标
+把手写 RAG 从 SQLite 纯 Python 余弦检索迁移到 PostgreSQL + pgvector，实现数据持久化（重启后不丢）、用户/会话/文档/消息管理，并提供前后端分离的 `/api/v1` 接口，供 Vue 3 前端调用。
+
+### 新增核心文件
+
+| 文件 | 职责 |
+|------|------|
+| `docs/schema.sql` | PostgreSQL + pgvector 建表脚本（users / sessions / documents / document_chunks / messages / products / orders） |
+| `src/ai_chat_demo/pg_db.py` | PostgreSQL 连接池（`ThreadedConnectionPool`，`get_connection()` 上下文管理器） |
+| `src/ai_chat_demo/pg_models.py` | Pydantic v2 分层 Schema（会话、消息、文档、RAG 问答、订单） |
+| `src/ai_chat_demo/pg_service.py` | 业务服务层：会话 CRUD、文档导入、pgvector Top-K 检索、RAG 问答、订单/库存 |
+| `src/ai_chat_demo/pg_routes.py` | FastAPI 路由层，前缀 `/api/v1`，鉴权与权限校验 |
+| `tests/test_pg_api.py` | 路由接口单元测试（会话创建、会话列表、RAG 持久化、跨用户权限拒绝） |
+
+### 前端（Vue 3）
+
+| 文件 | 职责 |
+|------|------|
+| `frontend/src/api/api-v1.js` | `/api/v1` 接口请求封装（会话、消息、文档、RAG 问答） |
+| `frontend/src/views/PgChatView.vue` | 基于 pgvector 的 RAG 聊天界面（会话列表、历史消息、引用来源展示） |
+| `frontend/src/views/PgKnowledgeView.vue` | 文档上传与管理界面（支持 .txt / .md / .markdown / .csv） |
+
+### 快速启动（第 8 周）
+
+```bash
+# 1. 启动 PostgreSQL + pgvector（Docker）
+docker run --name ai-pgvector -e POSTGRES_PASSWORD=123456 -p 5432:5432 -d pgvector/pgvector:pg16
+
+# 2. 创建数据库并建表
+docker exec -it ai-pgvector psql -U postgres -c "CREATE DATABASE ai_chat_demo;"
+docker cp docs/schema.sql ai-pgvector:/tmp/schema.sql
+docker exec -it ai-pgvector psql -U postgres -d ai_chat_demo -f /tmp/schema.sql
+
+# 3. 配置环境变量
+cp .env.example .env
+# 编辑 .env，填入 PG_HOST / PG_PORT / PG_DB / PG_USER / PG_PASSWORD
+
+# 4. 安装依赖并启动后端
+uv sync
+uv run python main.py
+
+# 5. 启动前端（另一个终端）
+cd frontend
+npm install
+npm run dev
+# 浏览器打开 http://localhost:5173
+```
+
+### API 分层说明
+
+- **路由层**（`pg_routes.py`）：只负责 HTTP 入参校验、鉴权、调用服务层，不写 SQL。
+- **服务层**（`pg_service.py`）：负责事务、pgvector 检索、业务逻辑，路由层不直接碰 `psycopg2`。
+- **连接层**（`pg_db.py`）：`ThreadedConnectionPool` 供 FastAPI 并发复用连接，`with get_connection()` 自动 commit/rollback/归还。
+
+### 验收标准（第 8 周）
+
+- [ ] PostgreSQL 正常启动，`docs/schema.sql` 执行无误，`vector` 扩展可用
+- [ ] `.env` 中 PostgreSQL 配置正确，后端启动不报错
+- [ ] 上传 txt/md 文档，能进入 PostgreSQL 并生成向量片段
+- [ ] 提出问题，能基于 pgvector 检索回答并显示引用来源
+- [ ] 重启后端后，同一会话的历史消息不丢
+- [ ] 前端 Vue 3 能正常调用 `/api/v1/*` 接口
+- [ ] `uv run python -m unittest tests.test_pg_api -v` 通过
+- [ ] Git 提交并打 Tag `v0.8-week08`
 
 ## License
 
