@@ -1,3 +1,4 @@
+import os
 import sys
 
 def main() -> None:
@@ -5,4 +6,6 @@ def main() -> None:
     import uvicorn
     from ai_chat_demo.app import create_app
 
-    uvicorn.run(create_app(), host="127.0.0.1", port=8000)
+    host = os.getenv("APP_HOST", "0.0.0.0")   # 容器需要 0.0.0.0 对外可达
+    port = int(os.getenv("APP_PORT", "8000"))
+    uvicorn.run(create_app(), host=host, port=port)

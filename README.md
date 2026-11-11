@@ -192,7 +192,7 @@ arguments 分散在后续 chunk），需要额外累积拼接，是下一步的�
 - [x] RAG 知识库（文档解析 → 切片 → 向量检索）
 - [x] Vue 3 前端替换 Gradio
 - [x] PostgreSQL + pgvector 持久化
-- [ ] Docker 部署（第 9 周）
+- [x] Docker 部署（第 9 周）
 
 ## 第 5–6 周：手写基础 RAG 与企业知识库
 
@@ -316,7 +316,78 @@ npm run dev
 - [ ] 重启后端后，同一会话的历史消息不丢
 - [ ] 前端 Vue 3 能正常调用 `/api/v1/*` 接口
 - [ ] `uv run python -m unittest tests.test_pg_api -v` 通过
-- [ ] Git 提交并打 Tag `v0.8-week08`
+- [x] Git 提交并打 Tag `v0.8-week08`
+
+## 第 9 周：Docker 部署
+
+### 本周目标
+把第 8 周的后端 + PostgreSQL + pgvector + Vue 3 前端全栈打包成可一键启动的 Docker 服务，实现"别人电脑也能跑"。
+
+### 新增核心文件
+
+| 文件 | 职责 |
+|------|------|
+| `Dockerfile` | 后端镜像（python:3.14-slim + uv，`uv sync --no-install-project` 分层缓存，容器启动时自动建表） |
+| `scripts/entrypoint.sh` | 后端入口：`pg_isready` 等待 db 就绪 → `psql` 执行 `docs/schema.sql` → 启动 CLI |
+| `cli.py` | 容器入口（改绑 `0.0.0.0`，可用 `APP_HOST` / `APP_PORT` 覆盖；本地开发用 `main.py` 保持 `127.0.0.1`） |
+| `frontend/Dockerfile` | 前端镜像（Node 20 构建 Vite 产物 → nginx 静态服务，多阶段构建） |
+| `frontend/nginx.conf` | nginx：静态资源 + Vue Router fallback + `/api` 反代 → `backend:8000`，关闭缓冲支持 SSE/流式 |
+| `docker-compose.yml` | 编排 db + backend + frontend，`db` 带 healthcheck，`backend` 等待 `service_healthy` 后启动，持久化卷 `ai_chat_pg_data` |
+| `.dockerignore` | 构建上下文忽略 `.venv`、`.env`、`node_modules`、`dist` 等，避免密钥入镜像 |
+
+### 启动入口说明
+
+`main.py` 保留给本地开发（`uvicorn.run(..., host="127.0.0.1")`）；容器走 `cli.py`，`pyproject.toml` 注册了 `ai-chat-demo = "ai_chat_demo.cli:main"` 命令。这样本地不暴露局域网端口，容器又能被 nginx / 宿主访问。
+
+### 快速启动（第 9 周）
+
+```bash
+# 1. 配置环境变量（关键：PG_HOST 本地为 localhost，compose 内被覆盖为 db）
+cp .env.example .env
+# 编辑 .env，填入 API_KEY / BASE_URL / MODEL_NAME（必填）
+
+# 2. 一条命令构建并启动全部服务
+docker compose up -d --build
+
+# 3. 验证
+docker compose ps                 # db 为 healthy、backend / frontend 为 Up
+curl http://localhost:8000/health # {"status":"ok", ...}
+curl http://localhost:5173/api/v1/sessions
+# 浏览器打开 http://localhost:5173
+```
+
+停止：`docker compose down`（保留数据卷）；想清空数据：`docker compose down -v`
+
+### 验收标准（第 9 周）
+
+- [x] FastAPI Docker 化（`Dockerfile` 能构建并启动）
+- [x] 前端 Docker 化（多阶段构建 + nginx，`5173` 能访问）
+- [x] PostgreSQL 正常运行（`pgvector/pgvector:pg16`，`healthcheck` 通过，`docs/schema.sql` 自动执行）
+- [x] 环境变量独立（`.env` 注入 compose，`.env` 在 `.gitignore` 且无密钥硬编码）
+- [x] 新环境按 README 启动（`docker compose up -d --build` 一步到位）
+- [x] 有基本日志（`docker compose logs -f backend` 能看到请求日志）
+- [x] 重启后数据不丢（`docker compose restart backend` 后 session 历史仍可读取）
+
+### 架构说明
+
+```
+localhost:5173  frontend(nginx) ── /api ──>  backend:8000 (FastAPI)
+                                                 │  PG_HOST=db
+                                                 ▼
+                                            db:5432 (PostgreSQL + pgvector)
+                                             卷：ai_chat_pg_data
+```
+
+### 常见问题
+
+**Q: 前端页面能开，但接口全部 Bad Gateway？**
+后端监听了 `127.0.0.1:8000`（容器回环），其他容器 / 宿主机连不了。容器启动入口（`cli.py`）必须 `uvicorn.run(..., host="0.0.0.0")`。
+
+**Q: `docker compose` 会不会误用 FastGPT 的那份配置？**
+不会。不带 `-f` 时只按固定名字找 `docker-compose.yml`；`docker-compose.fastgpt.yml` 必须显式 `-f docker-compose.fastgpt.yml` 才生效。两份不要同时跑，注意 5432 等端口冲突；诊断用 `docker compose config` 查看解析结果。
+
+**Q: 构建报 `unable to upgrade to h2c, received 502`？**
+Docker Desktop ↔ BuildKit 的瞬时通信故障，与 Dockerfile 内容无关（报错发生在解析前）。重跑 `docker build`，或完全退出重启 Docker Desktop（必要时 `wsl --shutdown`）后再试；检查 Docker Desktop → Settings → Resources → Proxies，若手动代理指向已停止的 Clash（127.0.0.1:7890）会被 502 拒绝。
 
 ## License
 

@@ -1,0 +1,14 @@
+.venv/
+.env
+__pycache__/
+*.pyc
+*.pyo
+data/
+*.db
+.pytest_cache
+node_modules
+dist
+.git
+.github
+.vscode
+.claude
