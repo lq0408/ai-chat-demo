@@ -193,6 +193,7 @@ arguments 分散在后续 chunk），需要额外累积拼接，是下一步的�
 - [x] Vue 3 前端替换 Gradio
 - [x] PostgreSQL + pgvector 持久化
 - [x] Docker 部署（第 9 周）
+- [x] 公网部署 + 可观测性（第 10 周）
 
 ## 第 5–6 周：手写基础 RAG 与企业知识库
 
@@ -388,6 +389,136 @@ localhost:5173  frontend(nginx) ── /api ──>  backend:8000 (FastAPI)
 
 **Q: 构建报 `unable to upgrade to h2c, received 502`？**
 Docker Desktop ↔ BuildKit 的瞬时通信故障，与 Dockerfile 内容无关（报错发生在解析前）。重跑 `docker build`，或完全退出重启 Docker Desktop（必要时 `wsl --shutdown`）后再试；检查 Docker Desktop → Settings → Resources → Proxies，若手动代理指向已停止的 Clash（127.0.0.1:7890）会被 502 拒绝。
+
+## 第 10 周：公网部署与可观测性
+
+### 本周目标
+
+把第 9 周的「本机能跑的 Docker 栈」变成「外部设备能访问、出问题能查、数据丢不了」的可交付项目（里程碑 M10：第一个公网 AI 项目）。
+
+### 新增核心文件
+
+```
+src/ai_chat_demo/logging_config.py   统一日志配置（stdout + LOG_LEVEL）
+scripts/backup.ps1                   PostgreSQL + /app/data 备份（保留 14 份）
+scripts/restore.ps1                  从备份恢复（DROP + 重建 + 回填）
+```
+
+改动文件：
+
+- `src/ai_chat_demo/app.py`：`setup_logging()`、请求日志中间件、`BUSINESS_SYSTEM_PROMPT` 提到模块级
+- `src/ai_chat_demo/cli.py`：`uvicorn.run(..., access_log=False)`
+- `src/ai_chat_demo/llm_client.py`：重试 / 工具调用日志
+- `main.py`：`access_log=False` 与容器入口保持一致
+- `docker-compose.yml`：新增 `LOG_LEVEL` 与 `ai_chat_data:/app/data` 数据卷
+
+### 日志：统一出口 + 三层粒度
+
+所有日志走 `logging_config.setup_logging()`，格式统一、输出到 stdout（12-factor：日志是事件流，文件由平台收集，不写 `/app/logs`）。
+
+```
+2026-11-16 14:06:31 INFO    [ai_chat_demo.app]        POST /api/business -> 200 (14501.7ms)
+2026-11-16 14:06:19 INFO    [ai_chat_demo.llm_client] 执行工具 check_inventory 参数={"product_name":"显示器"}
+2026-11-16 14:08:06 WARNING [ai_chat_demo.llm_client] 上游 5xx 错误（status=502），第 1 次重试
+```
+
+| 层级 | 内容 | 为什么需要 |
+|---|---|---|
+| 请求层 | 方法 / 路径 / 状态码 / 耗时 | 回答「哪个接口慢」 |
+| 工具层 | 工具名 + 参数前 200 字符 | 回答「模型调了什么、查了谁」 |
+| 重试层 | 重试次数 + 状态码 | 回答「昨天下午为什么慢」——重试成功后用户无感，不记就彻底丢失 |
+
+三条设计纪律：
+
+1. **启动时 `root.handlers.clear()`**，否则 uvicorn 与 `basicConfig` 叠加会让一条日志打三遍。
+2. **`access_log=False`**，请求日志只保留中间件这一个来源，避免重复计数与重复告警。
+3. **自己的代码 INFO，别人的库 WARNING**（`httpx2`/`httpx` 已降到 WARNING），否则一次 LLM 调用一行噪音会冲走业务日志。
+
+排查时用环境变量开详细日志，不必改代码重建：
+
+```powershell
+$env:LOG_LEVEL="DEBUG"; docker compose up -d --force-recreate backend
+```
+
+### 工具调用必须配 system prompt
+
+`tools=TOOL_SCHEMAS` 只让模型「能」调用工具，让它「真的去调」还需要 system prompt 约束。实测同一个问题：
+
+| 配置 | 现象 |
+|---|---|
+| 只传 `tools`，无 system prompt | 模型直接凭常识作答，`finish_reason=stop`、`tool_calls=0` |
+| 加 `BUSINESS_SYSTEM_PROMPT` 要求「先调工具取真实数据」 | `finish_reason=tool_calls`，日志出现 `执行工具 check_inventory`，耗时从 4.8s 涨到 14.5s（多一次模型往返） |
+
+判断工具链是否真的跑通，看**耗时翻倍 + 出现「执行工具」日志**，比看回答文本可靠得多。注意大量免费模型不支持 function calling，传了 `tools` 也不报错、只是当没看见；用 `tool_choice="required"` 可验证模型能力。
+
+### 数据持久化
+
+`database.py` 的 SQLite 与 `rag/vector_store.py` 的向量库都落在 `/app/data`。第 9 周没有挂卷，**容器重建数据全丢**。实测复现：下单 3 台显示器 → `docker compose up -d --force-recreate backend` → 订单凭空消失。
+
+修法是给 backend 挂命名卷：
+
+```yaml
+    volumes:
+      - ai_chat_data:/app/data
+```
+
+验证方式：下单 → 强制重建容器 → 再查订单，数据仍在。
+
+### 备份与恢复
+
+```powershell
+# 备份（产出 backups/postgres_<时间戳>.sql + data_<时间戳>.tar.gz，自动保留最近 14 份）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\backup.ps1
+
+# 恢复（会 DROP 并重建数据库，当前数据被覆盖）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\restore.ps1 -Latest
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\restore.ps1 -Timestamp 20261116_221502
+```
+
+恢复演练结论：备份含 7 张表（`document_chunks` / `documents` / `messages` / `orders` / `products` / `sessions` / `users`），恢复后会话、消息、文档、片段、订单全部回填，**备份之后新增的金丝雀订单被正确回滚**。
+
+两个踩过的坑，都写进脚本注释了：
+
+1. **`pg_dump` 必须带 `--if-exists`**。`--clean` 会生成 `DROP TABLE public.sessions;`，导入全新空库时这句报 `relation "public.sessions" does not exist`，配合 `psql -v ON_ERROR_STOP=1` 会让整个恢复在第 21 行中止——**一行数据都进不去，但脚本看起来「跑完了」**。这是最阴险的一类故障：退出码和日志都在骗你。
+2. **PowerShell 脚本必须存成 UTF-8 BOM**。否则中文注释被按 GBK 解析，出现 `Array index expression is missing`；更隐蔽的表现是变量名被乱码吞掉，`pg_dump` 报 `option requires an argument -- 'f'`。
+
+### 公网访问
+
+用 Cloudflare 无账号临时隧道（¥0，无需备案与服务器）：
+
+```powershell
+winget install Cloudflare.cloudflared --source winget
+cloudflared tunnel --url http://localhost:5173 --no-autoupdate
+```
+
+输出形如 `https://xxx-yyy-zzz.trycloudflare.com`，隧道指向 **frontend 的 5173**（由 nginx 反代 `/api`），不是后端的 8000——这样前端和接口同源，省掉 CORS。
+
+实测验收：
+
+| 项目 | 结果 |
+|---|---|
+| 公网首页 | `200`，TTFB 1.2s |
+| 公网调列表接口 | `200`，返回真实会话 |
+| 公网调 AI 业务接口 | `200`，返回「显示器的实时库存是 17 台」（真实走工具查库） |
+| API Key 泄漏 | `.env` 被 `.gitignore` 忽略；仓库仅 `fastgpt_client.py` 注释里有 `sk-or-v1-...` 占位符 |
+
+**临时隧道没有可用性保证，URL 每次重启都变**，只适合演示与验收。要长期可用需换成命名隧道（需要域名）或云服务器 + Caddy（见 `docs/deploy.md`）。
+
+### 已知问题（第 11 周处理）
+
+- `llm_client.py` 里 `chat_stream` / `achat_stream` / `chat_with_tools` 各自实现了一遍重试逻辑，改重试策略要改三处，且三处的重试条件已不完全一致。
+- LLM 故障时接口仍返回 **HTTP 200**（异常被 `catch` 成中文文本塞进正常响应），云监控看到一片绿。应改为抛自定义异常 → 路由层 `raise HTTPException(status_code=502)`。
+- `tests/test_rag_qa.py` 的 5 个用例依赖 `sentence_transformers`，它未写入 `pyproject.toml` 且容器 `uv sync --frozen` 不会安装，属既有问题（生产走 `LocalFallbackEmbedding`，不影响运行）。
+
+### 验收标准（第 10 周）
+
+- [x] 有公网 URL，外部设备能访问（`trycloudflare.com` 临时隧道）
+- [x] AI 正常调用（公网调 `/api/business` 走通 Tool Calling 并返回实时库存）
+- [x] 日志正常（请求 / 工具 / 重试三层，统一格式 + 耗时）
+- [x] API Key 未泄露（`.env` 已忽略，仓库无真实密钥）
+- [x] 重启后可恢复（`/app/data` 挂卷，容器重建数据不丢）
+- [x] 有备份恢复能力（`backup.ps1` / `restore.ps1`，金丝雀回滚验证通过）
+- [x] Git 提交并打 Tag `v0.10-week10`
 
 ## License
 

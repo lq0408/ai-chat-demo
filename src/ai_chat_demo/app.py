@@ -5,6 +5,9 @@
 保证开发态和部署态跑的是同一份代码。
 """
 import json
+import logging
+import os
+import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from pathlib import Path
@@ -15,6 +18,7 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, Field, ValidationError
 from ai_chat_demo.database import init_db
 from ai_chat_demo.llm_client import Llmclient
+from ai_chat_demo.logging_config import setup_logging
 from fastapi import FastAPI, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from ai_chat_demo.rag.embedding import LocalFallbackEmbedding
@@ -23,6 +27,8 @@ from ai_chat_demo.rag.pipeline import RagPipeline
 from ai_chat_demo.pg_routes import router as pg_router
 
 load_dotenv(encoding="utf-8")  # Load environment variables from a .env file
+
+logger = logging.getLogger("ai_chat_demo.app")
 
 class OrderInfo(BaseModel):
     product: str = Field(min_length=1, description="产品名称不能为空")
@@ -54,6 +60,21 @@ class DocumentInfo(BaseModel):
 
 class MessageResponse(BaseModel):
     message: str
+
+# 业务助手的系统提示词。
+# 工具调用靠的不是传 tools 参数，而是这段指令：模型必须知道"什么情况该调工具"。
+# 写成模块级常量，方便其他脚本/测试复用，也避免每次请求重新构造字符串。
+BUSINESS_SYSTEM_PROMPT = (
+    "你是电商订单与库存业务助手，可以调用工具读取实时数据：\n"
+    "- check_inventory(product_name)  查询商品实时库存\n"
+    "- get_order(order_id)            按订单号查询订单\n"
+    "- create_order(product_name, quantity)  创建订单并扣减库存\n"
+    "\n"
+    "必须遵守：\n"
+    "1. 凡是涉及「库存 / 订单 / 下单」的问题，先调用工具取真实数据，严禁凭记忆或猜测回答。\n"
+    "2. 工具返回 success=false 时，把 error 用中文说明给用户，不要编造数据。\n"
+    "3. 创建订单前先查库存，库存不足要明确告知还差多少。\n"
+)
 
 llm = Llmclient()
 
@@ -105,6 +126,7 @@ def history_to_messages(history: list, message: str) -> list[dict]:
 
 def create_app() -> FastAPI:
     """创建并返回装配好的 FastAPI 应用。"""
+    setup_logging()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -118,6 +140,22 @@ def create_app() -> FastAPI:
             close_pool()
 
     app = FastAPI(title="AI Chat Demo", lifespan=lifespan)
+
+    @app.middleware("http")
+    async def log_requests(request, call_next):
+        """每个请求一行日志：方法 路径 -> 状态码 (耗时)。
+
+        /health 探活太频繁，只记 DEBUG，避免刷屏。
+        """
+        start = time.perf_counter()
+        response = await call_next(request)
+        duration_ms = (time.perf_counter() - start) * 1000
+        path = request.url.path
+        if path == "/health":
+            logger.debug("%s %s -> %s (%.1fms)", request.method, path, response.status_code, duration_ms)
+        else:
+            logger.info("%s %s -> %s (%.1fms)", request.method, path, response.status_code, duration_ms)
+        return response
 
     # CORS 允许前端跨域访问
     app.add_middleware(
@@ -286,7 +324,7 @@ def create_app() -> FastAPI:
     async def business_handler(req:BusinessRequest):
         """订单/库存业务助手，支持 Tool Calling。"""
         try:
-            messages = history_to_messages(req.history, req.message)
+            messages = [{"role": "system", "content": BUSINESS_SYSTEM_PROMPT}] + history_to_messages(req.history, req.message)
             result = await run_in_threadpool(llm.chat_with_tools, messages)
             return BusinessResponse(response=result)
         except Exception as e:

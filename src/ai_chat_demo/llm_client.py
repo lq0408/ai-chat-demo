@@ -1,3 +1,4 @@
+import logging
 import os
 import time
 import json
@@ -8,6 +9,8 @@ from dotenv import load_dotenv
 from ai_chat_demo.tools import execute_tool_function, TOOL_SCHEMAS
 
 load_dotenv(encoding="utf-8")
+
+logger = logging.getLogger(__name__)
 
 class Llmclient:
     def __init__(self):
@@ -213,6 +216,8 @@ class Llmclient:
                 )
 
                 for tool_call in message.tool_calls:
+                    args_preview = (tool_call.function.arguments or "")[:200]
+                    logger.info("执行工具 %s 参数=%s", tool_call.function.name, args_preview)
                     result = execute_tool_function(tool_call.function.name, tool_call.function.arguments)
                     messages.append(
                         {
@@ -221,6 +226,7 @@ class Llmclient:
                             "content": json.dumps(result, ensure_ascii=False),
                         }
                     )
+            logger.warning("工具调用超过 %d 次上限，终止循环", self.max_tools_execute)
             return "工具调用次数过多，请换个问法。"
         except (APIConnectionError, RateLimitError) as e:
             return f"网络/限流异常: {str(e)}"
@@ -247,6 +253,9 @@ class Llmclient:
                 response = self.client.chat.completions.create(**kwargs)
                 if not response.choices:
                     attempt += 1
+                    logger.warning(
+                        "上游返回空 choices（provider 未产出 token），第 %d 次重试", attempt
+                    )
                     if attempt > self.max_retry:
                         raise RuntimeError("模型服务返回空响应（上游 provider 不可用）")
                     time.sleep(2 ** attempt)
@@ -261,6 +270,9 @@ class Llmclient:
                 # 5xx = provider 瞬时故障，值得重试
                 if e.status_code is not None and e.status_code >= 500:
                     attempt += 1
+                    logger.warning(
+                        "上游 5xx 错误（status=%s），第 %d 次重试", e.status_code, attempt
+                    )
                     if attempt > self.max_retry:
                         raise
                     time.sleep(2 ** attempt)

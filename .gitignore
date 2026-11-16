@@ -13,3 +13,6 @@ data/
 .env.fastgpt
 node_modules
 dist
+
+# 数据库备份产物（体积大且含业务数据，不入库）
+backups/
