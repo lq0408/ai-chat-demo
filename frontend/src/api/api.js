@@ -90,3 +90,39 @@ export const deleteDocument = (docId) => {
     method: 'POST',
   })
 }
+
+/**
+ * 上传数据分析文件（CSV / Excel）
+ * @param {File} file - 上传的数据文件
+ */
+export const uploadAnalysisDataset = async (file) => {
+  const formData = new FormData()
+  formData.append('file', file)
+  const res = await fetch(`${API_BASE}/api/analysis/upload`, {
+    method: 'POST',
+    body: formData,
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    throw new Error(data.detail || `HTTP ${res.status}`)
+  }
+  return data
+}
+
+/**
+ * 向已上传的数据集发起自然语言分析
+ * @param {string} datasetId - 上传接口返回的 dataset_id
+ * @param {string} question - 分析问题
+ */
+export const askAnalysis = async (datasetId, question) => {
+  const res = await fetch(`${API_BASE}/api/analysis/ask`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ dataset_id: datasetId, question }),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    throw new Error(data.detail || `HTTP ${res.status}`)
+  }
+  return data
+}

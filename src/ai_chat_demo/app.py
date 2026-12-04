@@ -25,6 +25,7 @@ from ai_chat_demo.rag.embedding import LocalFallbackEmbedding
 from ai_chat_demo.rag.vector_store import VectorStore
 from ai_chat_demo.rag.pipeline import RagPipeline
 from ai_chat_demo.pg_routes import router as pg_router
+from ai_chat_demo.analysis.routes import router as analysis_router
 
 load_dotenv(encoding="utf-8")  # Load environment variables from a .env file
 
@@ -168,6 +169,8 @@ def create_app() -> FastAPI:
 
     # pg版本的路由
     app.include_router(pg_router)
+    # 数据分析的路由
+    app.include_router(analysis_router)
 
     @app.get("/")
     async def root():

@@ -19,6 +19,9 @@
         <el-menu-item index="/knowledge">
           <span slot="title">知识库管理</span>
         </el-menu-item>
+        <el-menu-item index="/analysis">
+          <span slot="title">AI 数据分析</span>
+        </el-menu-item>
       </el-menu>
     </el-aside>
 
