@@ -1,420 +1,432 @@
 # AI Chat Demo
-FastAPI + Gradio + Qwen 实现的 AI 应用入门项目，覆盖结构化输出与工具调用。
 
-## 功能
-| 模块 | 说明 | 技术点 |
+面向企业场景的全栈 AI 应用示例仓库，包含三个可独立演示的交付物：企业知识库问答、业务助手（Tool Calling）、AI 数据分析助手（另含流式对话与结构化信息抽取基础能力）。后端 FastAPI，前端 Vue 3，数据层 PostgreSQL + pgvector，支持 Docker Compose 一键启动与公网演示。
+
+## 目录
+
+- [功能总览](#功能总览)
+- [系统架构](#系统架构)
+- [快速开始](#快速开始)
+- [作品一：企业知识库问答](#作品一企业知识库问答)
+- [作品二：业务助手（Tool Calling）](#作品二业务助手tool-calling)
+- [作品三：AI 数据分析助手](#作品三ai-数据分析助手)
+- [接口参考](#接口参考)
+- [数据模型](#数据模型)
+- [可观测性](#可观测性)
+- [备份与恢复](#备份与恢复)
+- [部署](#部署)
+- [测试](#测试)
+- [项目结构](#项目结构)
+- [已知限制](#已知限制)
+- [许可证](#许可证)
+
+## 功能总览
+
+| 能力 | 说明 | 关键技术 |
 |---|---|---|
-| 普通对话 | 浏览器实时流式输出 | Streaming |
-| 结构化输出 | 自然语言 → 符合 Schema 的 JSON | Pydantic |
-| 业务助手 | 查订单、查库存、创建订单 | Tool Calling + SQLite |
-| 知识库问答 | 上传文档 → 检索 → Qwen 回答 + 引用来源 | RAG（手写基础版） |
+| 流式对话 | 浏览器逐字输出，首字延迟低 | SSE + FastAPI StreamingResponse |
+| 结构化抽取 | 自然语言转符合 Schema 的 JSON，含字段级校验 | Pydantic v2 + Function Calling |
+| 业务助手 | 查订单、查库存、创建订单，由模型自主决定调用 | Tool Calling |
+| 知识库问答 | 文档上传 → 解析切片 → 向量检索 → 生成回答 + 引用来源 | pgvector 余弦检索 |
+| 数据分析 | 上传 CSV / Excel → 生成 pandas 代码沙箱执行 → 输出业务报告 | pandas + 受限 exec + 自愈重试 |
+| 会话管理 | 多会话隔离、历史消息持久化、按用户隔离 | PostgreSQL |
+| 容器化交付 | 三服务编排，数据库健康检查，数据卷持久化 | Docker Compose |
+| 可观测性 | 请求耗时、工具调用、重试三层结构化日志 | logging + stdout |
+| 备份恢复 | 全量备份与按时间点恢复 | pg_dump + tar |
 
-## 技术栈
-- Python 3.14 / [uv](https://docs.astral.sh/uv/) 包管理
-- FastAPI 0.142 + Uvicorn
-- Gradio 6.29（Web UI）
-- OpenAI SDK 0.x（对接 OpenRouter 兼容接口）
-- SQLite（Python 标准库）
-- PostgreSQL + pgvector（第 8 周：知识库持久化与向量检索）
-- psycopg2-binary（Python PostgreSQL 驱动）
-- Vue 3 + Vite + Element Plus（第 7–8 周：前端界面）
-- Pydantic v2
+## 系统架构
+
+```mermaid
+flowchart TB
+    subgraph Client["客户端"]
+        U["浏览器 / 移动设备"]
+    end
+
+    subgraph Edge["接入层"]
+        T["Cloudflare Tunnel<br/>可选，公网演示用"]
+        N["nginx :80<br/>静态资源 + /api 反向代理"]
+    end
+
+    subgraph App["应用层 FastAPI :8000"]
+        R1["路由层<br/>pg_routes.py / app.py"]
+        R2["服务层<br/>pg_service.py"]
+        R3["LLM 客户端<br/>llm_client.py"]
+        R4["RAG 管道<br/>rag/pipeline.py"]
+        R5["工具执行<br/>tools.py"]
+        R6["数据分析<br/>analysis/"]
+    end
+
+    subgraph Data["数据层"]
+        P[("PostgreSQL 16<br/>+ pgvector<br/>卷 ai_chat_pg_data")]
+        S[("本地文件<br/>/app/data<br/>卷 ai_chat_data")]
+    end
+
+    subgraph Ext["外部依赖"]
+        L["OpenAI 兼容 LLM 接口<br/>OpenRouter / Qwen"]
+        E["Embedding 接口"]
+    end
+
+    U -->|"HTTPS"| T
+    T -->|"HTTP"| N
+    N -->|"静态文件"| U
+    N -->|"/api/*"| R1
+    R1 --> R2
+    R1 --> R6
+    R2 --> P
+    R2 --> R3
+    R2 --> R4
+    R4 --> P
+    R3 --> R5
+    R6 --> R3
+    R5 --> P
+    R3 -->|"Chat Completions"| L
+    R4 -->|"向量化"| E
+    R2 --> S
+```
+
+### 一次问答请求的完整链路
+
+```mermaid
+sequenceDiagram
+    participant B as 浏览器
+    participant N as nginx
+    participant R as 路由层
+    participant S as 服务层
+    participant V as pgvector
+    participant L as LLM
+
+    B->>N: POST /api/v1/rag/ask
+    N->>R: 反向代理（同源，无 CORS）
+    R->>R: Pydantic 入参校验 + 用户鉴权
+    R->>S: ask_rag(question, session_id, top_k)
+    S->>V: 向量化问题 → 余弦 Top-K 检索
+    V-->>S: 命中片段 + 文档元数据
+    S->>L: Prompt = 片段 + 问题
+    L-->>S: 生成结果
+    S->>S: 写入 messages 表
+    S-->>R: 回答 + 引用来源
+    R-->>B: 200 JSON
+```
+
+### 工具调用的决策与执行
+
+```mermaid
+sequenceDiagram
+    participant B as 浏览器
+    participant R as 路由层
+    participant L as LLM
+    participant T as 工具执行器
+    participant D as PostgreSQL
+
+    B->>R: POST /api/business
+    R->>L: messages + tools schema + system prompt
+    L-->>R: tool_calls: check_inventory(product_name)
+    R->>T: 按名称分发执行
+    T->>D: SELECT stock FROM products
+    D-->>T: 实时库存
+    T-->>R: {success: true, data: ...}
+    R->>L: 追加 role=tool 消息
+    L-->>R: 自然语言结论
+    R-->>B: 200 回答文本
+```
+
+工具清单与职责：
+
+| 工具 | 入参 | 行为 | 失败语义 |
+|---|---|---|---|
+| `check_inventory` | `product_name` | 查询商品实时库存 | 商品不存在返回 `success=false` + 中文原因 |
+| `get_order` | `order_id` | 按订单号查询详情 | 订单不存在返回 `success=false` |
+| `create_order` | `product_name`, `quantity` | 校验库存 → 创建订单 → 扣减库存 | 库存不足时整单回滚，返回缺口数量 |
 
 ## 快速开始
 
-### 4.1 环境要求
+### 环境要求
 
-- Python 3.14+
-- [uv](https://docs.astral.sh/uv/getting-started/installation/)
+- Docker 与 Docker Compose v2（唯一必需依赖）
+- 若不走容器：Python 3.14+ 与 [uv](https://docs.astral.sh/uv/)
+- 一个 OpenAI 兼容的 LLM 接口凭据
 
-### 4.2 安装依赖
-
-\`\`\`bash
-uv sync
-\`\`\`
-
-### 4.3 配置 API Key
-
-复制环境变量模板：
-
-\`\`\`bash
-cp .env.example .env
-\`\`\`
-
-编辑 \`.env\`：
-
-\`\`\`
-API_KEY=你的 API Key
-BASE_URL=https://openrouter.ai/api/v1
-MODEL_NAME=你的模型名
-\`\`\`
-
-> \`.env\` 已被 \`.gitignore\` 忽略，不会提交到仓库。
-
-### 4.4 启动
-
-\`\`\`bash
-uv run python main.py
-\`\`\`
-
-或使用命令行入口：
-
-\`\`\`bash
-uv run ai-chat-demo
-\`\`\`
-
-### 4.5 访问
-
-浏览器打开 <http://127.0.0.1:8000>
-
-## 目录结构
-
-\`\`\`
-ai-chat-demo/
-├── main.py                  # 开发入口（薄壳，转调 create_app）
-├── .env.example             # 环境变量模板
-├── src/ai_chat_demo/
-│   ├── app.py               # FastAPI + Gradio 装配，create_app() 工厂
-│   ├── cli.py               # 命令行入口
-│   ├── llm_client.py        # LLM 客户端：流式 / 非流式 / 工具调用 / 重试
-│   ├── database.py          # SQLite 数据访问与建表
-│   ├── tools.py             # Tool Schema 定义与执行分发
-│   └── rag/                 # 第 5–6 周：手写基础 RAG
-│       ├── __init__.py      # 包入口，导出所有公共类
-│       ├── parser.py        # 文档解析（TXT/Markdown）
-│       ├── chunker.py       # 文本切片（带 overlap 重叠）
-│       ├── embedding.py     # 向量化（EmbeddingModel 接口 + 本地兜底）
-│       ├── vector_store.py  # SQLite 向量库 + Top-K 检索
-│       └── pipeline.py      # RAG 管道编排（ingest/search/answer）
-│   ├── pg_db.py              # 第 8 周：PostgreSQL 连接池
-│   ├── pg_models.py          # 第 8 周：Pydantic v2 分层 Schema
-│   ├── pg_service.py         # 第 8 周：业务服务层（会话/文档/RAG/订单）
-│   └── pg_routes.py          # 第 8 周：FastAPI 路由层（/api/v1）
-├── docs/
-│   └── schema.sql            # 第 8 周：PostgreSQL + pgvector 建表脚本
-├── frontend/
-│   ├── package.json          # 第 7–8 周：Vue 3 前端依赖
-│   ├── vite.config.js        # 第 7–8 周：Vite 配置 + /api 代理
-│   ├── index.html
-│   └── src/
-│       ├── main.js
-│       ├── App.vue
-│       ├── router/index.js
-│       ├── api/api-v1.js     # 第 8 周：/api/v1 前端请求封装
-│       └── views/
-│           ├── PgChatView.vue    # 第 8 周：基于 pgvector 的 RAG 聊天界面
-│           ├── PgKnowledgeView.vue # 第 8 周：文档上传与管理界面
-│           ├── ChatView.vue      # 第 7 周：原有聊天界面
-│           ├── KnowledgeView.vue # 第 7 周：原有知识库界面
-│           ├── ExtractView.vue   # 第 3 周：结构化输出界面
-│           ├── BusinessView.vue  # 第 4 周：业务助手界面
-│           └── StreamView.vue    # 第 2 周：流式对话界面
-├── tests/
-│   ├── test_tools.py        # 第 4 周：工具调用测试
-│   ├── test_rag.py          # 第 5 周：RAG 单元测试（12 个用例）
-│   ├── test_rag_qa.py       # 第 6 周：RAG 问答测试
-│   └── test_pg_api.py       # 第 8 周：PostgreSQL 路由接口测试
-├── data/
-│   └── knowledge/           # 第 6 周：知识库测试文档
-│       ├── employee_handbook.txt
-│       ├── leave_policy.txt
-│       ├── reimbursement.txt
-│       ├── it_support.txt
-│       └── expense_guide.txt
-└── *.db                     # SQLite 数据库文件（已 gitignore）
-\`\`\`
-
-## 核心设计
-
-### 6.1 工具调用的两套定义
-
-\`tools.py\` 里刻意分了两个东西：
-
-- \`TOOL_SCHEMAS\` —— 给**模型**看的 JSON Schema，决定模型"什么时候该调工具"
-- \`TOOL_FUNCTIONS\` —— 给 **Python** 看的函数映射，负责真正执行
-
-两者函数名必须一一对应，测试 \`test_01_schema_matches_functions\` 守住这条约束。
-
-### 6.2 重试与错误处理
-
-\`llm_client._create_with_retry()\` 统一处理所有重试：
-
-- 连接失败 / 限流 → 指数退避重试
-- 5xx → provider 瞬时故障，重试
-- **HTTP 200 但 body 里没有 \`choices\`** → OpenRouter 上游 provider 在产出 token 前失败，
-  OpenAI SDK 不会抛异常，必须自己判断
-
-业务方法（\`chat_normal\` / \`chat_with_tools\`）只负责把异常翻译成人话，不重复重试。
-
-### 6.3 Gradio 6 的 history 格式
-
-Gradio 6 的聊天历史是 \`[{'role': ..., 'content': ...}]\`（**dict 列表**），
-不是早期版本的 \`[(user, assistant)]\` 元组列表。
-
-\`app.py\` 的 \`history_to_messages()\` 负责转换，并把多模态的 \`content\`
-（可能是 \`[{'path': ...}, '文本']\` 混合列表）规整成纯文本——
-模型 API 要求 content 列表的元素必须全是 dict，否则报 400。
-
-## 测试
-
-\`\`\`bash
-uv run python -m unittest tests.test_tools -v
-\`\`\`
-
-覆盖：工具名一致性、库存/订单查询、下单扣减、库存不足回滚、异常入参。
-
-## 常见问题
-
-**Q: 提示「服务错误 502」？**
-上游 provider 临时不可用。程序自动重试 2 次（指数退避 2s / 4s），仍失败则稍后再试。
-
-**Q: 提示「模型服务返回空响应」？**
-同上，是 OpenRouter 返回了 HTTP 200 但没有 choices 的情况。
-
-**Q: 提示 400 \`"messages[1].content[0]" must be an object\`？**
-历史消息格式不符合 API 要求，\`history_to_messages()\` 会统一规整。
-若仍遇到，说明 content 出现了新的形态，需要补充规整规则。
-
-**Q: 首次启动报「no such table: products」？**
-数据库未初始化。正常启动会自动建表；若手动删过 \`data/\` 目录，重启即可。
-
-**Q: Windows 终端输出中文乱码 / \`UnicodeEncodeError\`？**
-终端编码是 GBK。运行 \`chcp 65001\` 切换 UTF-8，或用 \`PYTHONIOENCODING=utf-8\`。
-（Web 界面不受影响，浏览器是 UTF-8。）
-
-**Q: 支持流式 + 工具调用吗？**
-当前工具调用走非流式。流式下 \`tool_calls\` 是增量分片（id 在首个 chunk、
-arguments 分散在后续 chunk），需要额外累积拼接，是下一步的优化项。
-
-## 后续计划
-
-- [ ] 流式输出 + 工具调用（增量 \`tool_calls\` 拼接）
-- [x] RAG 知识库（文档解析 → 切片 → 向量检索）
-- [x] Vue 3 前端替换 Gradio
-- [x] PostgreSQL + pgvector 持久化
-- [x] Docker 部署（第 9 周）
-- [x] 公网部署 + 可观测性（第 10 周）
-
-## 第 5–6 周：手写基础 RAG 与企业知识库
-
-### 功能说明
-
-`src/ai_chat_demo/rag/` 实现了手写基础 RAG 管道，文档 → 解析 → 切片 → Embedding → 向量存储 → Top-K 检索 → Qwen 回答 + 引用来源。
-
-| 模块 | 文件 | 职责 |
-|------|------|------|
-| 文档解析 | `rag/parser.py` | 读取 `.txt` / `.md`，返回纯文本 |
-| 文本切片 | `rag/chunker.py` | 滑动窗口 + 句边界对齐 + overlap 重叠 |
-| 向量化 | `rag/embedding.py` | Embedding 接口 + 本地兜底向量 + 余弦相似度 |
-| 向量库 | `rag/vector_store.py` | SQLite 存储片段 + 向量，支持 Top-K 检索 |
-| 管道编排 | `rag/pipeline.py` | `ingest()` / `search()` / `answer()` |
-
-### 快速启动
+### 配置
 
 ```bash
-# 1. 安装依赖
-uv sync
-
-# 2. 配置 API Key（用于 Qwen 生成答案）
 cp .env.example .env
-# 编辑 .env，填入 API_KEY / BASE_URL / MODEL_NAME
-
-# 3. 启动服务
-uv run python main.py
-
-# 4. 访问知识库问答
-# 浏览器打开 http://127.0.0.1:8000，切到「知识库问答」标签页
-# 上传 data/knowledge/ 下的 .txt 文档，点击「导入选中文档」
-# 提出问题，查看 AI 回答与引用来源
 ```
 
-### 测试文档
+编辑 `.env`，按需填写：
 
-`data/knowledge/` 已内置 5 个示例知识库文档：
-- `employee_handbook.txt`：员工手册（入职、考勤、薪酬、离职）
-- `leave_policy.txt`：休假政策（年假、病假、事假、婚假产假）
-- `reimbursement.txt`：报销流程（时限、流程、发票要求）
-- `it_support.txt`：IT 支持（密码重置、VPN、报修、软件安装）
-- `expense_guide.txt`：差旅费报销标准
+| 变量 | 必填 | 说明 |
+|---|---|---|
+| `API_KEY` | 是 | 对话与工具调用使用的密钥 |
+| `BASE_URL` | 是 | OpenAI 兼容接口地址，如 `https://openrouter.ai/api/v1` |
+| `MODEL_NAME` | 是 | 对话模型标识 |
+| `EMBEDDING_API_KEY` / `EMBEDDING_BASE_URL` / `EMBEDDING_MODEL_NAME` | 否 | 向量化接口；未配置时回退到本地确定性向量 |
+| `PG_HOST` / `PG_PORT` / `PG_DB` / `PG_USER` / `PG_PASSWORD` | 否 | PostgreSQL 连接参数，容器内由 compose 注入 |
+| `LOG_LEVEL` | 否 | 日志级别，默认 `INFO` |
+| `LLM_TIMEOUT_SECONDS` / `LLM_MAX_RETRY` / `LLM_MAX_TOKENS` | 否 | 超时、重试次数、单次生成上限 |
 
-### 运行测试
+`.env` 已被 `.gitignore` 排除。变量优先级为：Shell 环境变量 > `.env` > Compose 默认值，临时覆盖时用 `Remove-Item Env:API_KEY`（PowerShell）或 `unset API_KEY`（bash）清理，否则会静默覆盖 `.env`。
 
-```bash
-# 第 5 周 RAG 测试
-uv run python -m unittest tests.test_rag -v
-
-# 第 4 周 工具调用测试（回归）
-uv run python -m unittest tests.test_tools -v
-```
-
-### 成本说明
-
-第 5–6 周 Embedding 默认使用 `LocalFallbackEmbedding`（本地哈希向量，¥0，无网络依赖）；Qwen 仅用于生成最终答案，走 OpenAI 兼容接口，按实际调用计费.
-
-
-## 第 8 周：PostgreSQL + pgvector + 产品化
-
-### 本周目标
-把手写 RAG 从 SQLite 纯 Python 余弦检索迁移到 PostgreSQL + pgvector，实现数据持久化（重启后不丢）、用户/会话/文档/消息管理，并提供前后端分离的 `/api/v1` 接口，供 Vue 3 前端调用。
-
-### 新增核心文件
-
-| 文件 | 职责 |
-|------|------|
-| `docs/schema.sql` | PostgreSQL + pgvector 建表脚本（users / sessions / documents / document_chunks / messages / products / orders） |
-| `src/ai_chat_demo/pg_db.py` | PostgreSQL 连接池（`ThreadedConnectionPool`，`get_connection()` 上下文管理器） |
-| `src/ai_chat_demo/pg_models.py` | Pydantic v2 分层 Schema（会话、消息、文档、RAG 问答、订单） |
-| `src/ai_chat_demo/pg_service.py` | 业务服务层：会话 CRUD、文档导入、pgvector Top-K 检索、RAG 问答、订单/库存 |
-| `src/ai_chat_demo/pg_routes.py` | FastAPI 路由层，前缀 `/api/v1`，鉴权与权限校验 |
-| `tests/test_pg_api.py` | 路由接口单元测试（会话创建、会话列表、RAG 持久化、跨用户权限拒绝） |
-
-### 前端（Vue 3）
-
-| 文件 | 职责 |
-|------|------|
-| `frontend/src/api/api-v1.js` | `/api/v1` 接口请求封装（会话、消息、文档、RAG 问答） |
-| `frontend/src/views/PgChatView.vue` | 基于 pgvector 的 RAG 聊天界面（会话列表、历史消息、引用来源展示） |
-| `frontend/src/views/PgKnowledgeView.vue` | 文档上传与管理界面（支持 .txt / .md / .markdown / .csv） |
-
-### 快速启动（第 8 周）
+### 启动
 
 ```bash
-# 1. 启动 PostgreSQL + pgvector（Docker）
-docker run --name ai-pgvector -e POSTGRES_PASSWORD=123456 -p 5432:5432 -d pgvector/pgvector:pg16
-
-# 2. 创建数据库并建表
-docker exec -it ai-pgvector psql -U postgres -c "CREATE DATABASE ai_chat_demo;"
-docker cp docs/schema.sql ai-pgvector:/tmp/schema.sql
-docker exec -it ai-pgvector psql -U postgres -d ai_chat_demo -f /tmp/schema.sql
-
-# 3. 配置环境变量
-cp .env.example .env
-# 编辑 .env，填入 PG_HOST / PG_PORT / PG_DB / PG_USER / PG_PASSWORD
-
-# 4. 安装依赖并启动后端
-uv sync
-uv run python main.py
-
-# 5. 启动前端（另一个终端）
-cd frontend
-npm install
-npm run dev
-# 浏览器打开 http://localhost:5173
-```
-
-### API 分层说明
-
-- **路由层**（`pg_routes.py`）：只负责 HTTP 入参校验、鉴权、调用服务层，不写 SQL。
-- **服务层**（`pg_service.py`）：负责事务、pgvector 检索、业务逻辑，路由层不直接碰 `psycopg2`。
-- **连接层**（`pg_db.py`）：`ThreadedConnectionPool` 供 FastAPI 并发复用连接，`with get_connection()` 自动 commit/rollback/归还。
-
-### 验收标准（第 8 周）
-
-- [ ] PostgreSQL 正常启动，`docs/schema.sql` 执行无误，`vector` 扩展可用
-- [ ] `.env` 中 PostgreSQL 配置正确，后端启动不报错
-- [ ] 上传 txt/md 文档，能进入 PostgreSQL 并生成向量片段
-- [ ] 提出问题，能基于 pgvector 检索回答并显示引用来源
-- [ ] 重启后端后，同一会话的历史消息不丢
-- [ ] 前端 Vue 3 能正常调用 `/api/v1/*` 接口
-- [ ] `uv run python -m unittest tests.test_pg_api -v` 通过
-- [x] Git 提交并打 Tag `v0.8-week08`
-
-## 第 9 周：Docker 部署
-
-### 本周目标
-把第 8 周的后端 + PostgreSQL + pgvector + Vue 3 前端全栈打包成可一键启动的 Docker 服务，实现"别人电脑也能跑"。
-
-### 新增核心文件
-
-| 文件 | 职责 |
-|------|------|
-| `Dockerfile` | 后端镜像（python:3.14-slim + uv，`uv sync --no-install-project` 分层缓存，容器启动时自动建表） |
-| `scripts/entrypoint.sh` | 后端入口：`pg_isready` 等待 db 就绪 → `psql` 执行 `docs/schema.sql` → 启动 CLI |
-| `cli.py` | 容器入口（改绑 `0.0.0.0`，可用 `APP_HOST` / `APP_PORT` 覆盖；本地开发用 `main.py` 保持 `127.0.0.1`） |
-| `frontend/Dockerfile` | 前端镜像（Node 20 构建 Vite 产物 → nginx 静态服务，多阶段构建） |
-| `frontend/nginx.conf` | nginx：静态资源 + Vue Router fallback + `/api` 反代 → `backend:8000`，关闭缓冲支持 SSE/流式 |
-| `docker-compose.yml` | 编排 db + backend + frontend，`db` 带 healthcheck，`backend` 等待 `service_healthy` 后启动，持久化卷 `ai_chat_pg_data` |
-| `.dockerignore` | 构建上下文忽略 `.venv`、`.env`、`node_modules`、`dist` 等，避免密钥入镜像 |
-
-### 启动入口说明
-
-`main.py` 保留给本地开发（`uvicorn.run(..., host="127.0.0.1")`）；容器走 `cli.py`，`pyproject.toml` 注册了 `ai-chat-demo = "ai_chat_demo.cli:main"` 命令。这样本地不暴露局域网端口，容器又能被 nginx / 宿主访问。
-
-### 快速启动（第 9 周）
-
-```bash
-# 1. 配置环境变量（关键：PG_HOST 本地为 localhost，compose 内被覆盖为 db）
-cp .env.example .env
-# 编辑 .env，填入 API_KEY / BASE_URL / MODEL_NAME（必填）
-
-# 2. 一条命令构建并启动全部服务
 docker compose up -d --build
-
-# 3. 验证
-docker compose ps                 # db 为 healthy、backend / frontend 为 Up
-curl http://localhost:8000/health # {"status":"ok", ...}
-curl http://localhost:5173/api/v1/sessions
-# 浏览器打开 http://localhost:5173
 ```
 
-停止：`docker compose down`（保留数据卷）；想清空数据：`docker compose down -v`
+### 验证
 
-### 验收标准（第 9 周）
-
-- [x] FastAPI Docker 化（`Dockerfile` 能构建并启动）
-- [x] 前端 Docker 化（多阶段构建 + nginx，`5173` 能访问）
-- [x] PostgreSQL 正常运行（`pgvector/pgvector:pg16`，`healthcheck` 通过，`docs/schema.sql` 自动执行）
-- [x] 环境变量独立（`.env` 注入 compose，`.env` 在 `.gitignore` 且无密钥硬编码）
-- [x] 新环境按 README 启动（`docker compose up -d --build` 一步到位）
-- [x] 有基本日志（`docker compose logs -f backend` 能看到请求日志）
-- [x] 重启后数据不丢（`docker compose restart backend` 后 session 历史仍可读取）
-
-### 架构说明
-
-```
-localhost:5173  frontend(nginx) ── /api ──>  backend:8000 (FastAPI)
-                                                 │  PG_HOST=db
-                                                 ▼
-                                            db:5432 (PostgreSQL + pgvector)
-                                             卷：ai_chat_pg_data
+```bash
+docker compose ps                            # db 为 healthy，backend / frontend 为 Up
+curl http://localhost:8000/health            # {"status":"ok", ...}
+curl http://localhost:5173/api/v1/sessions   # 会话列表
 ```
 
-### 常见问题
+浏览器打开 <http://localhost:5173>。
 
-**Q: 前端页面能开，但接口全部 Bad Gateway？**
-后端监听了 `127.0.0.1:8000`（容器回环），其他容器 / 宿主机连不了。容器启动入口（`cli.py`）必须 `uvicorn.run(..., host="0.0.0.0")`。
+### 停止
 
-**Q: `docker compose` 会不会误用 FastGPT 的那份配置？**
-不会。不带 `-f` 时只按固定名字找 `docker-compose.yml`；`docker-compose.fastgpt.yml` 必须显式 `-f docker-compose.fastgpt.yml` 才生效。两份不要同时跑，注意 5432 等端口冲突；诊断用 `docker compose config` 查看解析结果。
-
-**Q: 构建报 `unable to upgrade to h2c, received 502`？**
-Docker Desktop ↔ BuildKit 的瞬时通信故障，与 Dockerfile 内容无关（报错发生在解析前）。重跑 `docker build`，或完全退出重启 Docker Desktop（必要时 `wsl --shutdown`）后再试；检查 Docker Desktop → Settings → Resources → Proxies，若手动代理指向已停止的 Clash（127.0.0.1:7890）会被 502 拒绝。
-
-## 第 10 周：公网部署与可观测性
-
-### 本周目标
-
-把第 9 周的「本机能跑的 Docker 栈」变成「外部设备能访问、出问题能查、数据丢不了」的可交付项目（里程碑 M10：第一个公网 AI 项目）。
-
-### 新增核心文件
-
-```
-src/ai_chat_demo/logging_config.py   统一日志配置（stdout + LOG_LEVEL）
-scripts/backup.ps1                   PostgreSQL + /app/data 备份（保留 14 份）
-scripts/restore.ps1                  从备份恢复（DROP + 重建 + 回填）
+```bash
+docker compose down      # 保留数据卷
+docker compose down -v   # 同时删除数据卷（不可恢复）
 ```
 
-改动文件：
+### 本地开发（不走容器）
 
-- `src/ai_chat_demo/app.py`：`setup_logging()`、请求日志中间件、`BUSINESS_SYSTEM_PROMPT` 提到模块级
-- `src/ai_chat_demo/cli.py`：`uvicorn.run(..., access_log=False)`
-- `src/ai_chat_demo/llm_client.py`：重试 / 工具调用日志
-- `main.py`：`access_log=False` 与容器入口保持一致
-- `docker-compose.yml`：新增 `LOG_LEVEL` 与 `ai_chat_data:/app/data` 数据卷
+```bash
+uv sync
+uv run python main.py          # 后端 127.0.0.1:8000
+cd frontend && npm install && npm run dev   # 前端 5173
+```
 
-### 日志：统一出口 + 三层粒度
+## 作品一：企业知识库问答
 
-所有日志走 `logging_config.setup_logging()`，格式统一、输出到 stdout（12-factor：日志是事件流，文件由平台收集，不写 `/app/logs`）。
+### 解决的问题
+
+企业制度文档散落在共享盘与个人电脑中，员工查询依赖口口相传，制度更新后旧版本仍在流传。本模块把文档变成可检索的知识库，回答附带引用来源，便于核对原文。
+
+### 核心能力
+
+- 上传 `.txt` / `.md` / `.markdown` / `.csv`，服务端解析、切片、向量化并入库
+- 提问时检索最相关的片段，拼装 Prompt 交由 LLM 生成回答
+- 回答携带引用来源（文档名 + 片段），可回溯原文
+- 会话维度的多轮上下文，历史消息持久化
+
+### 关键实现
+
+| 环节 | 位置 | 说明 |
+|---|---|---|
+| 文档解析 | `src/ai_chat_demo/rag/parser.py` | 按扩展名读取为纯文本 |
+| 切片 | `src/ai_chat_demo/rag/chunker.py` | 滑动窗口 + 句边界对齐 + overlap，避免语义在边界被切断 |
+| 向量化 | `src/ai_chat_demo/rag/embedding.py` | 接口抽象 + 本地确定性兜底（无外部依赖，零成本） |
+| 向量存储 | `docs/schema.sql` 的 `document_chunks` | `vector` 列 + 余弦距离索引 |
+| 检索编排 | `src/ai_chat_demo/rag/pipeline.py` | `ingest()` / `search()` / `answer()` |
+| 路由 | `pg_routes.py` 的 `/api/v1/documents/upload`、`/api/v1/rag/ask` | 上传、列表、问答 |
+
+### 验收要点
+
+- [x] 至少导入 5 个文档（`data/knowledge/` 内置员工手册、休假政策、报销流程、IT 支持、差旅标准）
+- [x] 能基于知识库回答，并显示引用来源
+- [x] 20 个测试问题可批量回归（`tests/test_questions.py`）
+- [x] 文档与片段落库 PostgreSQL，重启不丢
+
+### 测试数据
+
+```bash
+docker exec ai-chat-backend ls /app/data/knowledge
+# employee_handbook.txt  leave_policy.txt  reimbursement.txt
+# it_support.txt         expense_guide.txt
+```
+
+### 界面截图
+
+![作品一：企业知识库问答](docs/screenshots/work1_rag.png)
+
+## 作品二：业务助手（Tool Calling）
+
+### 解决的问题
+
+客服与销售在回答「某商品还有多少库存」「订单到哪一步了」时必须登录后台逐条查询，且下单操作分散在多个页面。本模块让自然语言直接驱动业务接口，由模型判断需要调用哪个工具、传什么参数。
+
+### 核心能力
+
+- 三个业务工具：库存查询、订单查询、创建订单
+- 模型自主决策调用时机，无需前端硬编码流程
+- 创建订单前先查库存，库存不足时明确告知缺口并整单回滚
+- 每次工具调用记录名称与参数摘要，便于审计
+
+### 关键实现
+
+工具定义分成两份，职责分离：
+
+| 定义 | 位置 | 消费者 | 作用 |
+|---|---|---|---|
+| `TOOL_SCHEMAS` | `src/ai_chat_demo/tools.py` | LLM | JSON Schema，决定模型「能调什么、何时调」 |
+| `TOOL_FUNCTIONS` | `src/ai_chat_demo/tools.py` | Python | 名称到实现函数的映射，负责真实执行 |
+
+两者函数名必须一一对应，由 `tests/test_tools.py` 中的一致性用例守护。
+
+系统提示词位于 `src/ai_chat_demo/app.py` 的 `BUSINESS_SYSTEM_PROMPT`（模块级常量）。**这是工具链能否跑通的关键**：仅传 `tools` 参数只让模型「有能力」调用，是否真的调用取决于 system prompt 中的显式约束。缺少该约束时，模型会凭先验常识直接作答，日志中不出现工具调用记录，耗时也停留在单次模型往返的量级。
+
+### 验收要点
+
+- [x] 三个工具可被模型正确选中并传参
+- [x] 工具返回值能被模型正确解释为用户可读结论
+- [x] 库存不足时整单回滚，不产生半成品订单
+- [x] 工具调用可观测（日志含工具名与参数前 200 字符）
+
+### 界面截图
+
+![作品二：业务助手](docs/screenshots/work2_business.png)
+
+## 作品三：AI 数据分析助手
+
+### 解决的问题
+
+业务人员拿到销售或运营表格（CSV / Excel）后，往往需要写复杂透视表或脚本才能得出结论；而直接把整张表塞给大模型不仅 Token 成本高、受限于上下文长度，还会引发严重的“算术幻觉”。本模块先提取数据画像交由模型编写 pandas 代码，在受限沙箱中算出精确结果后再生成业务分析报告，确保每个数字有据可查。
+
+### 核心能力
+
+- 支持 `.csv` / `.tsv` / `.txt` / `.xlsx` / `.xls` 上传，自动识别 `utf-8-sig` / `utf-8` / `gbk` / `gb18030` 编码并清洗表头空格
+- 自动生成数据画像（行数、列类型、数值范围/均值、低基数类别取值、缺失率、前 5 行样例）
+- 受限 `exec` 沙箱执行（白名单 `__builtins__` + 高危关键字拦截 + 独立线程 10s 超时 + `df.copy()` 隔离）
+- 代码报错自愈闭环：执行失败时自动把异常信息喂回模型修正并重试（最多 2 次）
+- 结构化结果协议：统一序列化 `DataFrame` / `Series` / 标量，前端自适应表格渲染并支持折叠查看生成的 pandas 代码
+- 另保留 `/api/extract` 结构化信息抽取能力（Pydantic v2 校验），作为基础能力支撑业务流程
+
+### 关键实现
+
+| 环节 | 位置 | 说明 |
+|---|---|---|
+| 数据加载与画像 | `src/ai_chat_demo/analysis/loader.py` | 多编码 CSV/Excel 读取与结构特征提取 |
+| 沙箱执行与自愈 | `src/ai_chat_demo/analysis/executor.py` | 生成 pandas 代码、安全拦截、超时执行与报错重试 |
+| 报告生成 | `src/ai_chat_demo/analysis/report.py` | 严格绑定真实计算结果输出 3 段式中文业务报告 |
+| 接口路由 | `src/ai_chat_demo/analysis/routes.py` | `/api/analysis/upload` 与 `/api/analysis/ask` |
+| 前端页面 | `frontend/src/views/AnalysisView.vue` | 文件上传、画像折叠、示例提问、多态表格与代码展示 |
+
+### 验收要点
+
+- [x] 支持 CSV 与 Excel 多编码解析，识别缺失率与列类型
+- [x] 生成 pandas 代码在受限沙箱执行，报错可自动重试修复
+- [x] 报告数字严格来自真实计算结果，可展开代码核验口径
+- [x] 40 行多维度测试数据集 `test_sales.csv` 端到端跑通
+
+### 测试数据与演示脚本
+
+- 示例数据集：[`test_sales.csv`](test_sales.csv)（40 条订单记录，覆盖 4 个大区、3 个渠道、6 款商品与退货/缺失值样例）
+- 3 分钟演示录屏脚本：[`docs/demo_script.md`](docs/demo_script.md)
+
+### 界面截图
+
+![作品三：AI 数据分析助手](docs/screenshots/work3_analysis.png)
+
+## 接口参考
+
+### 系统
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/` | 版本信息 |
+| GET | `/health` | 健康检查，含数据库连通性与文档计数 |
+
+### 会话与消息（`/api/v1`）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/sessions` | 创建会话 |
+| GET | `/sessions` | 会话列表 |
+| GET | `/sessions/{session_id}` | 会话详情 |
+| POST | `/sessions/delete/{session_id}` | 删除会话 |
+| POST | `/messages` | 追加消息 |
+| GET | `/sessions/{session_id}/messages` | 历史消息 |
+
+### 知识库（`/api/v1`）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/documents/upload` | 上传并入库，触发解析切片与向量化 |
+| GET | `/documents` | 文档列表 |
+| POST | `/rag/ask` | 提问，返回回答与引用来源 |
+
+### 业务（`/api/v1`）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/orders` | 创建订单 |
+| GET | `/orders/{order_id}` | 查询订单 |
+| GET | `/inventory/{product_name}` | 查询库存 |
+
+### 数据分析（`/api/analysis`）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/upload` | 上传 CSV / Excel，返回 `dataset_id` 与数据画像 |
+| POST | `/ask` | 基于 `dataset_id` 提问，返回 pandas 代码、计算结果与分析报告 |
+
+### 兼容接口（`/api`）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/chat` | 非流式对话 |
+| POST | `/chat/stream` | 流式对话（SSE） |
+| POST | `/extract` | 结构化抽取 |
+| POST | `/business` | 业务助手（Tool Calling） |
+| POST | `/documents/upload` / `/documents/list` / `/documents/delete/{doc_id}` | 旧版文档管理 |
+
+## 数据模型
+
+```mermaid
+erDiagram
+    users ||--o{ sessions : owns
+    sessions ||--o{ messages : contains
+    documents ||--o{ document_chunks : splits_into
+    products ||--o{ orders : referenced_by
+
+    users {
+        int id PK
+        string username
+    }
+    sessions {
+        int id PK
+        int user_id FK
+        string title
+        timestamp created_at
+    }
+    messages {
+        int id PK
+        int session_id FK
+        string role
+        text content
+        timestamp created_at
+    }
+    documents {
+        int id PK
+        string filename
+        int chunk_count
+        timestamp created_at
+    }
+    document_chunks {
+        int id PK
+        int document_id FK
+        text content
+        vector embedding
+    }
+    products {
+        int id PK
+        string name
+        int stock
+    }
+    orders {
+        int id PK
+        string product_name
+        int quantity
+        timestamp created_at
+    }
+```
+
+建表脚本见 `docs/schema.sql`，包含 `vector` 扩展初始化与全部表结构，容器启动时由 `scripts/entrypoint.sh` 自动执行。
+
+## 可观测性
+
+日志统一输出到 stdout（12-factor：日志是事件流，文件由平台收集），格式为：
 
 ```
 2026-11-16 14:06:31 INFO    [ai_chat_demo.app]        POST /api/business -> 200 (14501.7ms)
@@ -422,104 +434,160 @@ scripts/restore.ps1                  从备份恢复（DROP + 重建 + 回填）
 2026-11-16 14:08:06 WARNING [ai_chat_demo.llm_client] 上游 5xx 错误（status=502），第 1 次重试
 ```
 
-| 层级 | 内容 | 为什么需要 |
+| 层级 | 记录内容 | 回答的问题 |
 |---|---|---|
-| 请求层 | 方法 / 路径 / 状态码 / 耗时 | 回答「哪个接口慢」 |
-| 工具层 | 工具名 + 参数前 200 字符 | 回答「模型调了什么、查了谁」 |
-| 重试层 | 重试次数 + 状态码 | 回答「昨天下午为什么慢」——重试成功后用户无感，不记就彻底丢失 |
+| 请求层 | 方法、路径、状态码、耗时 | 哪个接口慢 |
+| 工具层 | 工具名、参数前 200 字符 | 模型调了什么、查了谁 |
+| 重试层 | 重试次数、上游状态码 | 为什么某段时间整体变慢 |
 
-三条设计纪律：
+设计约束：
 
-1. **启动时 `root.handlers.clear()`**，否则 uvicorn 与 `basicConfig` 叠加会让一条日志打三遍。
-2. **`access_log=False`**，请求日志只保留中间件这一个来源，避免重复计数与重复告警。
-3. **自己的代码 INFO，别人的库 WARNING**（`httpx2`/`httpx` 已降到 WARNING），否则一次 LLM 调用一行噪音会冲走业务日志。
+- 启动时清空 root handlers，避免 uvicorn 与 `basicConfig` 叠加导致单条日志重复输出
+- 关闭 uvicorn 访问日志，请求日志只保留中间件这一个来源
+- 第三方库（`httpx` / `httpx2`）降至 WARNING，避免单次 LLM 调用刷屏淹没业务日志
+- 只记录「发生了什么」，不记录消息正文与密钥
 
-排查时用环境变量开详细日志，不必改代码重建：
+调整级别无需改代码：
 
-```powershell
-$env:LOG_LEVEL="DEBUG"; docker compose up -d --force-recreate backend
+```bash
+LOG_LEVEL=DEBUG docker compose up -d --force-recreate backend
 ```
 
-### 工具调用必须配 system prompt
+查看日志：
 
-`tools=TOOL_SCHEMAS` 只让模型「能」调用工具，让它「真的去调」还需要 system prompt 约束。实测同一个问题：
-
-| 配置 | 现象 |
-|---|---|
-| 只传 `tools`，无 system prompt | 模型直接凭常识作答，`finish_reason=stop`、`tool_calls=0` |
-| 加 `BUSINESS_SYSTEM_PROMPT` 要求「先调工具取真实数据」 | `finish_reason=tool_calls`，日志出现 `执行工具 check_inventory`，耗时从 4.8s 涨到 14.5s（多一次模型往返） |
-
-判断工具链是否真的跑通，看**耗时翻倍 + 出现「执行工具」日志**，比看回答文本可靠得多。注意大量免费模型不支持 function calling，传了 `tools` 也不报错、只是当没看见；用 `tool_choice="required"` 可验证模型能力。
-
-### 数据持久化
-
-`database.py` 的 SQLite 与 `rag/vector_store.py` 的向量库都落在 `/app/data`。第 9 周没有挂卷，**容器重建数据全丢**。实测复现：下单 3 台显示器 → `docker compose up -d --force-recreate backend` → 订单凭空消失。
-
-修法是给 backend 挂命名卷：
-
-```yaml
-    volumes:
-      - ai_chat_data:/app/data
+```bash
+docker compose logs -f backend
+docker compose logs --tail 100 backend
+docker compose logs backend | grep WARNING
 ```
 
-验证方式：下单 → 强制重建容器 → 再查订单，数据仍在。
+## 备份与恢复
 
-### 备份与恢复
+备份同时覆盖 PostgreSQL 与 `/app/data`（SQLite 业务库与向量库），默认保留最近 14 份。
 
 ```powershell
-# 备份（产出 backups/postgres_<时间戳>.sql + data_<时间戳>.tar.gz，自动保留最近 14 份）
+# Windows
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\backup.ps1
-
-# 恢复（会 DROP 并重建数据库，当前数据被覆盖）
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\restore.ps1 -Latest
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\restore.ps1 -Timestamp 20261116_221502
 ```
 
-恢复演练结论：备份含 7 张表（`document_chunks` / `documents` / `messages` / `orders` / `products` / `sessions` / `users`），恢复后会话、消息、文档、片段、订单全部回填，**备份之后新增的金丝雀订单被正确回滚**。
+```bash
+# Linux
+./scripts/backup.sh
+./scripts/restore.sh
+```
 
-两个踩过的坑，都写进脚本注释了：
+```bash
+# 定时备份（每天 03:00）
+0 3 * * * cd /opt/ai-chat-demo && ./scripts/backup.sh >> /var/log/aichat-backup.log 2>&1
+```
 
-1. **`pg_dump` 必须带 `--if-exists`**。`--clean` 会生成 `DROP TABLE public.sessions;`，导入全新空库时这句报 `relation "public.sessions" does not exist`，配合 `psql -v ON_ERROR_STOP=1` 会让整个恢复在第 21 行中止——**一行数据都进不去，但脚本看起来「跑完了」**。这是最阴险的一类故障：退出码和日志都在骗你。
-2. **PowerShell 脚本必须存成 UTF-8 BOM**。否则中文注释被按 GBK 解析，出现 `Array index expression is missing`；更隐蔽的表现是变量名被乱码吞掉，`pg_dump` 报 `option requires an argument -- 'f'`。
+恢复会 `DROP` 并重建数据库，当前数据被覆盖。演练时必须验证行数或业务数据，而非仅看退出码：`pg_dump` 需带 `--if-exists`，否则导入空库时首条 `DROP TABLE` 即报错，配合 `ON_ERROR_STOP=1` 会在第一条语句处中止，脚本表面正常但一行数据未进。
 
-### 公网访问
+## 部署
 
-用 Cloudflare 无账号临时隧道（¥0，无需备案与服务器）：
+### 公网演示（临时隧道，零成本）
 
 ```powershell
-winget install Cloudflare.cloudflared --source winget
 cloudflared tunnel --url http://localhost:5173 --no-autoupdate
 ```
 
-输出形如 `https://xxx-yyy-zzz.trycloudflare.com`，隧道指向 **frontend 的 5173**（由 nginx 反代 `/api`），不是后端的 8000——这样前端和接口同源，省掉 CORS。
+隧道指向前端 5173 而非后端 8000，由 nginx 反代 `/api`，前端与接口同源，无需处理 CORS。输出中的 `https://*.trycloudflare.com` 地址可被外部设备访问。
 
-实测验收：
+临时隧道无可用性保证，地址每次重启都会变化，仅适用于演示与验收。
 
-| 项目 | 结果 |
-|---|---|
-| 公网首页 | `200`，TTFB 1.2s |
-| 公网调列表接口 | `200`，返回真实会话 |
-| 公网调 AI 业务接口 | `200`，返回「显示器的实时库存是 17 台」（真实走工具查库） |
-| API Key 泄漏 | `.env` 被 `.gitignore` 忽略；仓库仅 `fastgpt_client.py` 注释里有 `sk-or-v1-...` 占位符 |
+### 生产部署
 
-**临时隧道没有可用性保证，URL 每次重启都变**，只适合演示与验收。要长期可用需换成命名隧道（需要域名）或云服务器 + Caddy（见 `docs/deploy.md`）。
+需域名与云服务器时使用 Caddy 自动签发并续期证书：
 
-### 已知问题（第 11 周处理）
+```
+你的域名.com {
+    reverse_proxy localhost:5173
+}
+```
 
-- `llm_client.py` 里 `chat_stream` / `achat_stream` / `chat_with_tools` 各自实现了一遍重试逻辑，改重试策略要改三处，且三处的重试条件已不完全一致。
-- LLM 故障时接口仍返回 **HTTP 200**（异常被 `catch` 成中文文本塞进正常响应），云监控看到一片绿。应改为抛自定义异常 → 路由层 `raise HTTPException(status_code=502)`。
-- `tests/test_rag_qa.py` 的 5 个用例依赖 `sentence_transformers`，它未写入 `pyproject.toml` 且容器 `uv sync --frozen` 不会安装，属既有问题（生产走 `LocalFallbackEmbedding`，不影响运行）。
+安全清单：
 
-### 验收标准（第 10 周）
+- 云安全组仅开放 `22` / `80` / `443`，**不开放 5432**
+- 生产环境将 compose 端口改为 `127.0.0.1:5432:5432`，仅本机可连
+- `.env` 权限设为 `600`，不入库
 
-- [x] 有公网 URL，外部设备能访问（`trycloudflare.com` 临时隧道）
-- [x] AI 正常调用（公网调 `/api/business` 走通 Tool Calling 并返回实时库存）
-- [x] 日志正常（请求 / 工具 / 重试三层，统一格式 + 耗时）
-- [x] API Key 未泄露（`.env` 已忽略，仓库无真实密钥）
-- [x] 重启后可恢复（`/app/data` 挂卷，容器重建数据不丢）
-- [x] 有备份恢复能力（`backup.ps1` / `restore.ps1`，金丝雀回滚验证通过）
-- [x] Git 提交并打 Tag `v0.10-week10`
+完整方案见 [`docs/deploy.md`](docs/deploy.md)。
 
-## License
+## 测试
+
+```bash
+# 全部单元测试（容器内执行，依赖与运行环境一致）
+docker exec ai-chat-backend uv run python -m unittest discover -s tests
+
+# 分项
+uv run python -m unittest tests.test_tools -v    # 工具调用与库存扣减
+uv run python -m unittest tests.test_rag -v      # 解析、切片、检索
+uv run python -m unittest tests.test_pg_api -v   # /api/v1 路由
+uv run python tests/test_questions.py            # 20 个知识库问题回归
+uv run python tests/test_analysis.py             # AI 数据分析助手端到端验证
+```
+
+## 项目结构
+
+```
+ai-chat-demo/
+├── main.py                       # 本地开发入口（uvicorn，绑定 127.0.0.1）
+├── Dockerfile                    # 后端镜像
+├── docker-compose.yml            # db + backend + frontend 编排
+├── .env.example                  # 环境变量模板
+├── pyproject.toml
+├── src/ai_chat_demo/
+│   ├── app.py                    # FastAPI 装配、请求日志中间件、业务路由
+│   ├── cli.py                    # 容器入口（0.0.0.0，可用 APP_HOST/APP_PORT 覆盖）
+│   ├── llm_client.py             # LLM 客户端：流式 / 非流式 / 工具调用 / 重试
+│   ├── logging_config.py         # 统一日志配置
+│   ├── database.py               # SQLite 数据访问与建表
+│   ├── tools.py                  # 工具 Schema 与执行分发
+│   ├── pg_db.py                  # PostgreSQL 连接池
+│   ├── pg_models.py              # Pydantic 分层 Schema
+│   ├── pg_service.py             # 业务服务层
+│   ├── pg_routes.py              # /api/v1 路由层
+│   ├── analysis/
+│   │   ├── loader.py             # CSV/Excel 加载与数据画像
+│   │   ├── executor.py           # pandas 代码生成、受限沙箱执行与自愈重试
+│   │   ├── report.py             # 基于真实结果的业务报告生成
+│   │   └── routes.py             # /api/analysis 上传与问答接口
+│   └── rag/
+│       ├── parser.py             # 文档解析
+│       ├── chunker.py            # 切片（overlap + 句边界对齐）
+│       ├── embedding.py          # 向量化接口 + 本地兜底
+│       ├── vector_store.py       # SQLite 向量库（兼容路径）
+│       └── pipeline.py           # ingest / search / answer
+├── frontend/
+│   ├── Dockerfile                # 多阶段构建：Node 构建 → nginx 静态服务
+│   ├── nginx.conf                # 静态资源 + Vue Router fallback + /api 反代
+│   └── src/
+│       ├── api/api-v1.js         # /api/v1 请求封装
+│       ├── router/index.js
+│       └── views/                # 对话、知识库、业务助手、数据分析、抽取等页面
+├── docs/
+│   ├── schema.sql                # PostgreSQL + pgvector 建表脚本
+│   ├── deploy.md                 # 部署、日志、备份、故障排查
+│   ├── rag_comparison.md         # 手写 RAG 与 FastGPT 方案对比
+│   ├── demo_script.md            # 3 分钟作品集演示录屏脚本
+│   └── screenshots/              # 三大作品界面截图
+├── scripts/
+│   ├── entrypoint.sh             # 等待数据库就绪 → 执行建表 → 启动服务
+│   ├── backup.ps1 / restore.ps1  # Windows 备份与恢复
+│   └── backup.sh  / restore.sh   # Linux 备份与恢复
+├── tests/                        # 工具、RAG、路由、知识库问题回归
+└── data/knowledge/               # 内置示例文档
+```
+
+## 已知限制
+
+- **流式与工具调用未合并**：工具调用走非流式路径，流式下 `tool_calls` 为增量分片（`id` 在首个 chunk，`arguments` 分散在后续 chunk），需额外累积拼接。
+- **重试逻辑存在三份实现**：`chat_stream` / `achat_stream` / `chat_with_tools` 各自实现了一遍，调整重试策略需同步修改三处。
+- **上游故障仍返回 HTTP 200**：异常被捕获并转换为中文提示文本，监控无法通过状态码感知故障，应改为抛出异常并由路由层映射为 502。
+- **`tests/test_rag_qa.py` 缺少依赖声明**：该文件依赖 `sentence_transformers`，未写入 `pyproject.toml`，容器内 `uv sync --frozen` 不会安装。生产路径使用本地确定性向量，不受影响。
+- **无身份认证**：当前用户体系仅用于数据隔离，未接入登录与令牌校验，公网暴露前需补充。
+
+## 许可证
 
 MIT
