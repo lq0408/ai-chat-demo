@@ -24,7 +24,7 @@ class Llmclient:
         # max_tokens 是输出上限，不是输入长度；避免误设为 256k 导致请求异常/过量生成。
         self.max_length = int(os.getenv("LLM_MAX_TOKENS", "4096"))
         self.max_tools_execute = 5 #工具最大循环次数
-        self.temparature = 0.7  # 温度参数，控制生成文本的随机性
+        self.temperature = 0.7  # 温度参数，控制生成文本的随机性
         # 同步客户端继续供普通问答、工具调用和 Gradio 使用。
         self.client = OpenAI(
             api_key=self.api_key,
@@ -47,7 +47,7 @@ class Llmclient:
             "model": self.model,
             "messages": messages,
             "stream": False,
-            "temperature": self.temparature,
+            "temperature": self.temperature,
             "max_tokens": self.max_length
         }
         if response_format is not None:
@@ -80,7 +80,7 @@ class Llmclient:
                     model = self.model,
                     messages = messages,
                     stream = True,
-                    temperature = self.temparature,
+                    temperature = self.temperature,
                     max_tokens = self.max_length
                 )
                 produced = False
@@ -135,7 +135,7 @@ class Llmclient:
                     model=self.model,
                     messages=messages,
                     stream=True,
-                    temperature=self.temparature,
+                    temperature=self.temperature,
                     max_tokens=self.max_length,
                 )
 
@@ -197,7 +197,7 @@ class Llmclient:
                     messages = messages,
                     stream = False,
                     tools = TOOL_SCHEMAS,
-                    temperature = self.temparature,
+                    temperature = self.temperature,
                     max_tokens = self.max_length
                 )
 
