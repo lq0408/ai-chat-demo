@@ -26,6 +26,7 @@ from ai_chat_demo.rag.vector_store import VectorStore
 from ai_chat_demo.rag.pipeline import RagPipeline
 from ai_chat_demo.pg_routes import router as pg_router
 from ai_chat_demo.analysis.routes import router as analysis_router
+from ai_chat_demo.agent.routes import router as agent_router
 
 load_dotenv(encoding="utf-8")  # Load environment variables from a .env file
 
@@ -171,6 +172,8 @@ def create_app() -> FastAPI:
     app.include_router(pg_router)
     # 数据分析的路由
     app.include_router(analysis_router)
+    # agent路由
+    app.include_router(agent_router)
 
     @app.get("/")
     async def root():
