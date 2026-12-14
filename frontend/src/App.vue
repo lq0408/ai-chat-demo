@@ -22,6 +22,9 @@
         <el-menu-item index="/analysis">
           <span slot="title">AI 数据分析</span>
         </el-menu-item>
+        <el-menu-item index="/agent">
+          <span slot="title">多 Agent 工作台</span>
+        </el-menu-item>
       </el-menu>
     </el-aside>
 

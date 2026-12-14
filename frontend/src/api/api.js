@@ -126,3 +126,43 @@ export const askAnalysis = async (datasetId, question) => {
   }
   return data
 }
+
+/**
+ * 启动多 Agent 状态机
+ */
+export const runAgent = async (message, threadId = null, datasetId = null) => {
+  const res = await fetch(`${API_BASE}/api/agent/run`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      message,
+      thread_id: threadId,
+      dataset_id: datasetId,
+    }),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    throw new Error(data.detail || `HTTP ${res.status}`)
+  }
+  return data
+}
+
+/**
+ * 提交 HITL 人工审批决策，恢复执行
+ */
+export const resumeAgent = async (threadId, approved, comment = '') => {
+  const res = await fetch(`${API_BASE}/api/agent/resume`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      thread_id: threadId,
+      approved,
+      comment,
+    }),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    throw new Error(data.detail || `HTTP ${res.status}`)
+  }
+  return data
+}
