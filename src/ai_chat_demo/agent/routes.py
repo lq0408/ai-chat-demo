@@ -12,6 +12,7 @@ from starlette.concurrency import run_in_threadpool
 
 from ai_chat_demo.agent.graph import build_agent_graph
 from ai_chat_demo.llm_client import Llmclient
+from ai_chat_demo.agent.context_manager import create_checkpointer
 
 router = APIRouter(prefix="/api/agent", tags=["agent"])
 
@@ -22,7 +23,7 @@ def _get_graph():
     """惰性初始化全局编译好的 LangGraph 实例（共享同一份 Checkpointer）。"""
     global _graph
     if _graph is None:
-        _graph = build_agent_graph(llm=Llmclient())
+        _graph = build_agent_graph(llm=Llmclient(), checkpointer=create_checkpointer())
     return _graph
 
 

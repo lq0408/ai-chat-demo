@@ -7,6 +7,7 @@ import time
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+from ai_chat_demo.agent.context_manager import ContextCompactor,truncate_tool_output
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +72,7 @@ class AgentRunner:
         tool_executor: ToolExecutor,
         system_prompt: str = "",
         config: AgentConfig | None = None,
+        compactor: ContextCompactor | None = None,
     ) -> None:
         self.llm = llm
         self.tools = tools
@@ -80,6 +82,7 @@ class AgentRunner:
             "如果工具返回错误，请仔细阅读错误信息并修正参数后重试，不要重复提交完全相同的错误参数。"
         )
         self.config = config or AgentConfig()
+        self.compactor = compactor
 
     def run(
         self,
@@ -102,6 +105,8 @@ class AgentRunner:
 
             # 1. 调用模型决策下一步（直接回答 or 调用工具）
             try:
+                if self.compactor is not None:
+                    messages, _ = self.compactor.compact_if_needed(messages)
                 response = self._call_llm(messages)
             except Exception as exc:
                 logger.exception("Agent 第 %d 步调用模型失败", step_idx)
@@ -233,11 +238,12 @@ class AgentRunner:
                         "_reflection_hint": "工具执行失败。请先检查错误信息与参数类型/取值，修正后再尝试，或直接向用户说明无法完成的原因。",
                     }
 
+                observation = json.dumps(observation, ensure_ascii=False)
                 messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": tc.id,
-                        "content": json.dumps(observation, ensure_ascii=False),
+                        "content": truncate_tool_output(observation),
                     }
                 )
 
