@@ -93,6 +93,7 @@ def build_agent_graph(
     analysis_fn: Callable[[str, str], dict[str, Any]] | None = None,
     tool_executor: Callable[[str, str], dict[str, Any]] = execute_tool_function,
     checkpointer: Any = None,
+    readonly_tools: list[dict[str, Any]] | None = None,
 ):
     """构建并编译多 Agent + HITL 状态图。
 
@@ -321,7 +322,7 @@ def build_agent_graph(
         # 分支 2：只读查询 -> 复用阶段 A1 的 AgentRunner（且只注入只读工具集）
         runner = AgentRunner(
             llm=llm,
-            tools=READONLY_TOOL_SCHEMAS,
+            tools=readonly_tools if readonly_tools is not None else READONLY_TOOL_SCHEMAS,
             tool_executor=tool_executor,
             system_prompt=(
                 "你是电商只读查询客服，只能使用 check_inventory 和 get_order 查询真实库存或订单。"

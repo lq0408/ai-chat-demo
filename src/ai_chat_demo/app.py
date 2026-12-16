@@ -140,6 +140,8 @@ def create_app() -> FastAPI:
             await llm.aclose()
             from ai_chat_demo.pg_db import close_pool
             close_pool()
+            from ai_chat_demo.agent.routes import close_agent_resources
+            close_agent_resources()
 
     app = FastAPI(title="AI Chat Demo", lifespan=lifespan)
 

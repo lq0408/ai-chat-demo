@@ -3,9 +3,9 @@
     <el-card class="header-card" shadow="never">
       <div class="header-row">
         <div>
-          <h2 class="title">多 Agent 智能工作台（LangGraph + HITL）</h2>
+          <h2 class="title">多 Agent 智能工作台（LangGraph + MCP + HITL + SSE）</h2>
           <p class="subtitle">
-            统一入口自动路由至知识库 RAG / 业务客服 / 数据分析；高危下单自动暂停等待人工审批。
+            统一入口自动路由至知识库 RAG / 业务客服（MCP） / 数据分析；实时推送节点进度，高危下单自动暂停等待人工审批。
           </p>
         </div>
         <el-button size="small" @click="clearMessages">清空对话</el-button>
@@ -29,7 +29,7 @@
 
     <div class="chat-list">
       <div v-if="messages.length === 0" class="empty-tip">
-        输入任意业务问题，或点击上方「快捷体验」按钮，观察路由决策、执行轨迹与高危操作人工审批。
+        输入任意业务问题，或点击上方「快捷体验」按钮，实时观察节点执行进度、路由决策与高危操作人工审批。
       </div>
 
       <el-card
@@ -46,8 +46,24 @@
           <el-tag v-if="msg.route" type="success" size="small" effect="plain">
             路由：{{ routeLabel(msg.route) }}
           </el-tag>
+          <el-tag v-if="msg.status === 'running'" type="info" size="small">
+            执行中...
+          </el-tag>
           <el-tag v-if="msg.status === 'waiting_approval'" type="warning" size="small">
             等待人工审批
+          </el-tag>
+        </div>
+
+        <!-- SSE 实时节点进度条 -->
+        <div v-if="msg.progress && msg.progress.length > 0" class="progress-steps">
+          <el-tag
+            v-for="(stepText, idx) in msg.progress"
+            :key="idx"
+            size="small"
+            type="info"
+            effect="plain"
+          >
+            ✓ {{ stepText }}
           </el-tag>
         </div>
 
@@ -122,7 +138,7 @@
 <script setup>
 import { ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { resumeAgent, runAgent } from '../api/api'
+import { resumeAgent, runAgentStream } from '../api/api'
 
 const inputText = ref('')
 const loading = ref(false)
@@ -138,7 +154,7 @@ const quickSamples = [
 const routeLabel = (route) => {
   const map = {
     rag: '知识库专家 (RAG)',
-    business: '业务客服专家 (Tool)',
+    business: '业务客服专家 (MCP)',
     analysis: '数据分析专家 (Code)',
     general: '通用对话',
   }
@@ -160,22 +176,49 @@ const sendMessage = async (presetText = null) => {
     content: text,
   })
 
+  // 先插入运行中占位消息，随 SSE 事件实时刷新
+  messages.value.push({
+    id: `${Date.now()}-a`,
+    role: 'assistant',
+    content: '正在调度 Multi-Agent 处理中...',
+    route: '',
+    status: 'running',
+    threadId: '',
+    pendingAction: null,
+    trace: [],
+    progress: [],
+    comment: '',
+    approvalHandled: false,
+  })
+  const reactiveMsg = messages.value[messages.value.length - 1]
+
   loading.value = true
   try {
-    const res = await runAgent(text)
-    messages.value.push({
-      id: `${Date.now()}-a`,
-      role: 'assistant',
-      content: res.answer,
-      route: res.route,
-      status: res.status,
-      threadId: res.thread_id,
-      pendingAction: res.pending_action,
-      trace: res.trace || [],
-      comment: '',
-      approvalHandled: false,
+    await runAgentStream(text, (ev) => {
+      if (ev.type === 'start') {
+        reactiveMsg.threadId = ev.thread_id
+      } else if (ev.type === 'node_done') {
+        if (ev.route) reactiveMsg.route = ev.route
+        reactiveMsg.progress.push(ev.label)
+      } else if (ev.type === 'interrupt') {
+        reactiveMsg.status = 'waiting_approval'
+        reactiveMsg.route = ev.route || reactiveMsg.route
+        reactiveMsg.content = ev.message
+        reactiveMsg.pendingAction = ev.pending_action
+        reactiveMsg.trace = ev.trace || []
+      } else if (ev.type === 'final') {
+        reactiveMsg.status = 'completed'
+        reactiveMsg.route = ev.route || reactiveMsg.route
+        reactiveMsg.content = ev.answer
+        reactiveMsg.trace = ev.trace || []
+      } else if (ev.type === 'error') {
+        reactiveMsg.status = 'error'
+        reactiveMsg.content = ev.message
+      }
     })
   } catch (err) {
+    reactiveMsg.status = 'error'
+    reactiveMsg.content = `请求失败：${err.message}`
     ElMessage.error(`请求失败：${err.message}`)
   } finally {
     loading.value = false
@@ -197,6 +240,7 @@ const handleApproval = async (msg, approved) => {
       threadId: res.thread_id,
       pendingAction: null,
       trace: res.trace || [],
+      progress: [],
     })
   } catch (err) {
     ElMessage.error(`提交审批失败：${err.message}`)
@@ -260,6 +304,12 @@ const handleApproval = async (msg, approved) => {
   display: flex;
   gap: 8px;
   align-items: center;
+  margin-bottom: 8px;
+}
+.progress-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
   margin-bottom: 8px;
 }
 .msg-body {

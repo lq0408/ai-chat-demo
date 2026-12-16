@@ -166,3 +166,47 @@ export const resumeAgent = async (threadId, approved, comment = '') => {
   }
   return data
 }
+
+/**
+ * 流式启动多 Agent 状态机（SSE），每收到一条结构化事件回调 onEvent(event)
+ */
+export const runAgentStream = async (message, onEvent, threadId = null, datasetId = null) => {
+  const res = await fetch(`${API_BASE}/api/agent/run/stream`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      message,
+      thread_id: threadId,
+      dataset_id: datasetId,
+    }),
+  })
+  if (!res.ok || !res.body) {
+    const data = await res.json().catch(() => ({}))
+    throw new Error(data.detail || `HTTP ${res.status}`)
+  }
+
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder('utf-8')
+  let buffer = ''
+
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+
+    const lines = buffer.split('\n')
+    buffer = lines.pop() || ''
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim()
+      if (!line.startsWith('data:')) continue
+      const payload = line.slice(5).trim()
+      if (!payload || payload === '[DONE]') continue
+      try {
+        onEvent(JSON.parse(payload))
+      } catch {
+        // 忽略偶发非 JSON 帧
+      }
+    }
+  }
+}
