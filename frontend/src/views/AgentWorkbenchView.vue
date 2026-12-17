@@ -149,6 +149,7 @@ const quickSamples = [
   { label: '买 1 台显示器（触发 HITL 审批）', text: '帮我买 1 台显示器' },
   { label: '查知识库（RAG 路由）', text: '你们的退换货政策是什么？' },
   { label: '打招呼（通用路由）', text: '你好，介绍一下你能做什么' },
+  { label: '并行子 Agent（查库存 + 查政策）', text: '帮我查一下显示器还有多少库存，同时告诉我公司的退换货政策是什么' },
 ]
 
 const routeLabel = (route) => {
@@ -157,6 +158,7 @@ const routeLabel = (route) => {
     business: '业务客服专家 (MCP)',
     analysis: '数据分析专家 (Code)',
     general: '通用对话',
+    multi: '并行子 Agent 协同',
   }
   return map[route] || route
 }

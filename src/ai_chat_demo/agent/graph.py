@@ -21,10 +21,13 @@ from langgraph.types import interrupt
 
 from ai_chat_demo.agent.runner import AgentConfig, AgentRunner
 from ai_chat_demo.tools import TOOL_SCHEMAS, execute_tool_function
+from concurrent.futures import ThreadPoolExecutor
+import time
+from ai_chat_demo.agent.subagent import SubagentOrchestrator, SubagentReport, SubagentSpec
 
 logger = logging.getLogger(__name__)
 
-RouteType = Literal["rag", "business", "analysis", "general"]
+RouteType = Literal["rag", "business", "analysis", "multi", "general"]
 
 # 仅包含只读工具，确保不经过 HITL 审批的通道绝对无法偷跑 create_order（纵深防御）
 READONLY_TOOL_SCHEMAS = [
@@ -34,15 +37,16 @@ READONLY_TOOL_SCHEMAS = [
 SUPERVISOR_SYSTEM_PROMPT = """你是一个企业 AI 总控路由器（Supervisor）。
 请根据用户输入判断应该交由哪位专家处理，并严格只返回合法 JSON（不要 Markdown 代码块）：
 {
-  "route": "rag" | "business" | "analysis" | "general",
+  "route": "rag" | "business" | "analysis" | "multi" | "general",
   "reason": "一句简短的中文路由理由"
 }
 
 路由规则：
-- "rag"：询问企业规章制度、产品说明、文档知识、退换货政策等知识库问题。
-- "business"：查询商品库存、查询订单状态、创建订单/下单购买等实时业务操作。
+- "rag"：仅询问企业规章制度、产品说明、文档知识、退换货政策等知识库问题。
+- "business"：仅查询商品库存、查询订单状态、创建订单/下单购买等实时业务操作。
 - "analysis"：对已上传的 CSV/Excel 数据集做统计、分组汇总、趋势分析、排名计算。
-- "general"：普通打招呼、闲聊或不属于以上三类的问题。
+- "multi"：同时横跨多个领域的复合问题（例如既要查实时库存/订单，又要查企业制度/退换货政策），需要多个子 Agent 并行联合调查。
+- "general"：普通打招呼、闲聊或不属于以上类别的问题。
 """
 
 BUSINESS_PLAN_SYSTEM_PROMPT = """你是电商业务风控前置规划器。
@@ -64,7 +68,19 @@ BUSINESS_PLAN_SYSTEM_PROMPT = """你是电商业务风控前置规划器。
   "reason": "只读查询，无需审批"
 }
 """
+MULTI_PLANNER_PROMPT = """你是多 Agent 任务拆解规划器。
+请把用户的复合问题拆解为 1 到 4 个彼此独立、可并行执行的子任务，严格只返回合法 JSON（不要 Markdown 代码块）：
+{
+  "subtasks": [
+    {"agent": "business_scout" | "knowledge_scout" | "general_scout", "task": "清晰具体的单一子任务指令"}
+  ]
+}
 
+可用子 Agent 能力：
+- "business_scout"：只读业务巡检（查询指定商品库存、查询指定订单状态）。如果涉及多个商品或多个订单，可拆成多个并行的 business_scout 任务。
+- "knowledge_scout"：企业知识库检索（查询制度、退换货政策、产品手册、售后条款等）。
+- "general_scout"：通用分析/对比/计算（不依赖外部库，适合做规则解释或通用推理）。
+"""
 
 class AgentState(TypedDict, total=False):
     """LangGraph 共享状态字典。"""
@@ -131,7 +147,7 @@ def build_agent_graph(
         )
         parsed = _extract_json_dict(raw)
         route = parsed.get("route", "general")
-        if route not in ("rag", "business", "analysis", "general"):
+        if route not in ("rag", "business", "analysis","multi", "general"):
             route = "general"
         reason = str(parsed.get("reason") or "默认路由")
 
@@ -357,12 +373,123 @@ def build_agent_graph(
             "trace": [{"node": "business_reject", "cancelled": True}],
         }
 
+    def parallel_subagents_node(state: AgentState) -> dict[str, Any]:
+        """通用并行子 Agent 节点：LLM 动态拆解子任务 -> 按花名册匹配 -> run_parallel 并发 -> synthesize 汇总。"""
+        question = state["user_input"]
+        orch = SubagentOrchestrator(llm=llm, max_workers=4)
+        rag_handler = rag_fn or _default_rag_fn
+
+        # 把知识库检索也封装成标准 Tool，这样所有专家都能统一做成 SubagentSpec！
+        rag_tool_schema = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "search_knowledge_base",
+                    "description": "检索企业知识库文档并回答制度、产品说明、售后政策等问题",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "description": "要检索的问题关键词"}
+                        },
+                        "required": ["query"],
+                    },
+                },
+            }
+        ]
+
+        def _rag_tool_executor(name: str, raw_args: str) -> dict[str, Any]:
+            if name != "search_knowledge_base":
+                return {"success": False, "error": f"未知工具 {name}"}
+            try:
+                params = json.loads(raw_args) if raw_args else {}
+                query = str(params.get("query") or question)
+                return {"success": True, "data": rag_handler(query)}
+            except Exception as exc:
+                return {"success": False, "error": f"知识库查询失败: {exc}"}
+
+        # 通用子 Agent 花名册（以后加新能力只需在这里多注册 1 项）
+        registry: dict[str, SubagentSpec] = {
+            "business_scout": SubagentSpec(
+                name="business_scout",
+                system_prompt="你是只读业务巡检子 Agent，调用工具获取真实库存或订单后，用 100 字以内给出事实结论。",
+                tools=readonly_tools if readonly_tools is not None else READONLY_TOOL_SCHEMAS,
+                tool_executor=tool_executor,
+                max_steps=4,
+                max_total_tokens=6000,
+            ),
+            "knowledge_scout": SubagentSpec(
+                name="knowledge_scout",
+                system_prompt="你是企业知识库检索子 Agent，请调用 search_knowledge_base 获取文档依据后，用 120 字以内给出准确结论。",
+                tools=rag_tool_schema,
+                tool_executor=_rag_tool_executor,
+                max_steps=3,
+                max_total_tokens=6000,
+            ),
+            "general_scout": SubagentSpec(
+                name="general_scout",
+                system_prompt="你是通用分析子 Agent，请针对委派的子问题直接给出简洁、条理清晰的结论（150 字以内）。",
+                tools=[],
+                max_steps=2,
+                max_total_tokens=4000,
+            ),
+        }
+
+        # 第 1 步：Planner 动态拆解用户的任意复合问题
+        plan_raw = llm.chat_normal(
+            [
+                {"role": "system", "content": MULTI_PLANNER_PROMPT},
+                {"role": "user", "content": question},
+            ]
+        )
+        plan_data = _extract_json_dict(plan_raw)
+        raw_subtasks = plan_data.get("subtasks") if isinstance(plan_data.get("subtasks"), list) else []
+
+        assignments: list[tuple[SubagentSpec, str]] = []
+        for item in raw_subtasks[:4]:
+            if not isinstance(item, dict):
+                continue
+            agent_key = str(item.get("agent") or "general_scout")
+            sub_task = str(item.get("task") or "").strip()
+            if agent_key in registry and sub_task:
+                assignments.append((registry[agent_key], sub_task))
+
+        # 兜底：若 Planner 没拆出有效子任务，至少交给 general_scout 处理
+        if not assignments:
+            assignments = [(registry["general_scout"], question)]
+
+        # 第 2 步：真正调用 SubagentOrchestrator.run_parallel() 并行隔离执行
+        reports = orch.run_parallel(assignments)
+
+        # 第 3 步：主 Agent 拿着各子 Agent 的精炼战报汇总输出（静态前缀命中 Prompt Caching）
+        final_answer = orch.synthesize(question, reports)
+        return {
+            "answer": final_answer,
+            "trace": [
+                {
+                    "node": "parallel_subagents",
+                    "planned_count": len(assignments),
+                    "subagents": [
+                        {
+                            "name": r.name,
+                            "task": r.task,
+                            "stop_reason": r.stop_reason,
+                            "steps_used": r.steps_used,
+                            "isolated_tokens": r.isolated_tokens,
+                            "latency_ms": r.latency_ms,
+                        }
+                        for r in reports
+                    ],
+                }
+            ],
+        }   
+
     # ---- 条件路由函数 ----
     def route_after_supervisor(state: AgentState) -> str:
         mapping = {
             "rag": "rag_expert",
             "business": "business_plan",
             "analysis": "analysis_expert",
+            "multi": "parallel_subagents",
             "general": "general_expert",
         }
         return mapping.get(state.get("route", "general"), "general_expert")
@@ -383,6 +510,7 @@ def build_agent_graph(
     builder.add_node("human_approval", human_approval_node)
     builder.add_node("business_execute", business_execute_node)
     builder.add_node("business_reject", business_reject_node)
+    builder.add_node("parallel_subagents",parallel_subagents_node)
 
     builder.add_edge(START, "supervisor")
     builder.add_conditional_edges(
@@ -393,6 +521,7 @@ def build_agent_graph(
             "business_plan": "business_plan",
             "analysis_expert": "analysis_expert",
             "general_expert": "general_expert",
+            "parallel_subagents": "parallel_subagents",
         },
     )
     builder.add_edge("rag_expert", END)
@@ -417,6 +546,7 @@ def build_agent_graph(
     )
     builder.add_edge("business_execute", END)
     builder.add_edge("business_reject", END)
+    builder.add_edge("parallel_subagents", END)
 
     return builder.compile(checkpointer=checkpointer or MemorySaver())
 

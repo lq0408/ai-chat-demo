@@ -41,6 +41,7 @@ NODE_LABELS: dict[str, str] = {
     "human_approval": "人工审批决策记录完成",
     "business_execute": "业务工具执行完成",
     "business_reject": "已取消高危业务操作",
+    "parallel_subagents": "并行子 Agent 联合调查与汇总完成",
 }
 
 
