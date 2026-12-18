@@ -39,6 +39,8 @@ services:
       LLM_MAX_RETRY: ${LLM_MAX_RETRY:-2}
       LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-4096}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      AGENT_CHECKPOINTER: ${AGENT_CHECKPOINTER:-postgres}
+      AGENT_USE_MCP: ${AGENT_USE_MCP:-true}
     ports:
       - "8000:8000"
     volumes:
